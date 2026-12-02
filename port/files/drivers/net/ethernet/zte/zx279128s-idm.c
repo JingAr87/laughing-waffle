@@ -363,8 +363,8 @@ static u32 zx_idm_tx_reclaim_locked(struct zx_eth_adapter *adapter,
 	return freed;
 }
 
-static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
-			       struct sk_buff *skb)
+static bool zx_idm_check_l3_ul_raw(struct zx_eth_adapter *adapter,
+				   const u8 *ip_ptr, unsigned int ip_len)
 {
 	struct zx_ppe_tuple t;
 	const struct iphdr *iph;
@@ -372,12 +372,10 @@ static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
 
 	if (!READ_ONCE(adapter->ppe_active))
 		return false;
-	if (skb->protocol != htons(ETH_P_IP))
-		return false;
-	if (unlikely(!pskb_may_pull(skb, sizeof(struct iphdr))))
+	if (unlikely(ip_len < sizeof(struct iphdr)))
 		return false;
 
-	iph = (const struct iphdr *)skb->data;
+	iph = (const struct iphdr *)ip_ptr;
 	if (iph->version != 4 || iph->ihl != 5)
 		return false;
 	if (iph->frag_off & htons(IP_MF | IP_OFFSET))
@@ -387,9 +385,9 @@ static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
 	if (iph->protocol == IPPROTO_TCP) {
 		const struct tcphdr *th;
 
-		if (unlikely(skb->len < ihl + sizeof(struct tcphdr)))
+		if (unlikely(ip_len < ihl + sizeof(struct tcphdr)))
 			return false;
-		th = (const struct tcphdr *)(skb->data + ihl);
+		th = (const struct tcphdr *)(ip_ptr + ihl);
 		/* Keep SYN/FIN/RST on the Linux stack for conntrack */
 		if (th->syn || th->fin || th->rst)
 			return false;
@@ -398,9 +396,9 @@ static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
 	} else if (iph->protocol == IPPROTO_UDP) {
 		const struct udphdr *uh;
 
-		if (unlikely(skb->len < ihl + sizeof(struct udphdr)))
+		if (unlikely(ip_len < ihl + sizeof(struct udphdr)))
 			return false;
-		uh = (const struct udphdr *)(skb->data + ihl);
+		uh = (const struct udphdr *)(ip_ptr + ihl);
 		t.sport = uh->source;
 		t.dport = uh->dest;
 	} else {
@@ -415,16 +413,98 @@ static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
 				      zx_ppe_ul_ht_params) != NULL;
 }
 
+static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
+			       struct sk_buff *skb)
+{
+	if (skb->protocol != htons(ETH_P_IP))
+		return false;
+	if (unlikely(!pskb_may_pull(skb, sizeof(struct iphdr))))
+		return false;
+	return zx_idm_check_l3_ul_raw(adapter, skb->data, skb->len);
+}
+
+static bool zx_idm_tx_submit(struct zx_eth_adapter *adapter,
+			     struct sk_buff *skb, u8 idm_port, u8 ssid,
+			     bool is_l2)
+{
+	struct sk_buff *free_list[64];
+	u32 freed = 0, fi, idx;
+	unsigned int len;
+	dma_addr_t dma;
+	__le32 *desc;
+
+	if (unlikely(skb->len < 32)) {
+		if (skb_put_padto(skb, 32))
+			return true;
+	}
+	len = skb->len;
+
+	/* For page_pool-recycled Wi-Fi RX SKBs (mt76), payload bytes >=128
+	 * were written directly to DRAM by WFDMA RX and never dirtied by CPU.
+	 * Cleaning only the first 128B cuts PL310 L2 cache ops by ~12x.
+	 */
+	dma = dma_map_single(adapter->dev, skb->data,
+			     (skb->pp_recycle && len > 128) ? 128 : len,
+			     DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(adapter->dev, dma)))
+		return false;
+
+	spin_lock_bh(&adapter->idm_tx_lock);
+	/* Routine reclaim happens once per NAPI burst in zx_idm_wifi_rx_flush();
+	 * only reclaim inline here if the 4096-entry TX ring is half full (matches
+	 * stock plat-zxic_128s.ko threshold) to avoid per-packet writel/outer_sync.
+	 */
+	if (unlikely(adapter->idm_tx_pending >= 1024))
+		freed = zx_idm_tx_reclaim_locked(adapter, free_list,
+						 ARRAY_SIZE(free_list));
+
+	if (unlikely(adapter->idm_tx_pending >= ZX_IDM_RING_LEN - 16)) {
+		adapter->idm_tx_full++;
+		spin_unlock_bh(&adapter->idm_tx_lock);
+		for (fi = 0; fi < freed; fi++)
+			napi_consume_skb(free_list[fi], 64);
+		dma_unmap_single(adapter->dev, dma, len, DMA_TO_DEVICE);
+		return false;
+	}
+
+	idx = adapter->idm_tx_prod & ZX_IDM_RING_MASK;
+	desc = adapter->idm_tx_ring + idx * 2;
+	desc[0] = cpu_to_le32((u32)dma);
+	desc[1] = cpu_to_le32((len & 0x3fff) |
+			      ((u32)(ssid & 0x7) << 28) |
+			      ((u32)(idm_port & 0x1) << 31));
+
+	adapter->idm_tx_skbs[idx] = skb;
+	adapter->idm_tx_dmas[idx] = dma;
+	adapter->idm_tx_lens[idx] = len;
+	adapter->idm_tx_prod++;
+	adapter->idm_tx_pending++;
+	adapter->idm_tx_unflushed++;
+
+	if (is_l2)
+		adapter->idm_tx_l2++;
+	else
+		adapter->idm_tx_l3++;
+
+	if (adapter->idm_tx_unflushed >= 64) {
+		dma_wmb();
+		writel(adapter->idm_tx_unflushed << 16,
+		       adapter->base + ZX_IDM_TX_DOORBELL);
+		adapter->idm_tx_unflushed = 0;
+	}
+	spin_unlock_bh(&adapter->idm_tx_lock);
+	for (fi = 0; fi < freed; fi++)
+		napi_consume_skb(free_list[fi], 64);
+
+	return true;
+}
+
 bool zx_idm_wifi_rx(struct sk_buff *skb)
 {
 	struct zx_eth_adapter *adapter;
 	const struct ethhdr *eth;
 	u8 idm_port = 0, ssid = 0;
-	bool found = false, is_l2 = false, is_l3 = false;
-	dma_addr_t dma;
-	unsigned int len;
-	u32 idx;
-	__le32 *desc;
+	bool found = false, is_l2 = false;
 	int i;
 
 	rcu_read_lock();
@@ -468,81 +548,21 @@ bool zx_idm_wifi_rx(struct sk_buff *skb)
 	 * L2 LAN <-> Wi-Fi UL stays on the stall-free Linux bridge/GMAC path
 	 * because sustained L2 IDM TX bursts into sbrg can stall after ~8 s.
 	 */
-	if (READ_ONCE(adapter->idm_br_mac_valid) &&
-	    ether_addr_equal(eth->h_dest, adapter->idm_br_mac) &&
-	    zx_idm_check_l3_ul(adapter, skb)) {
-		is_l3 = true;
-	} else {
+	if (!(READ_ONCE(adapter->idm_br_mac_valid) &&
+	      ether_addr_equal(eth->h_dest, adapter->idm_br_mac) &&
+	      zx_idm_check_l3_ul(adapter, skb))) {
 		rcu_read_unlock();
 		return false;
 	}
 
 	/* Restore 14B Ethernet header for IDM DMA */
 	skb_push(skb, ETH_HLEN);
-	if (unlikely(skb->len < 32)) {
-		if (skb_put_padto(skb, 32)) {
-			rcu_read_unlock();
-			return true;
-		}
-	}
-	len = skb->len;
-
-	dma = dma_map_single(adapter->dev, skb->data, len, DMA_TO_DEVICE);
-	if (unlikely(dma_mapping_error(adapter->dev, dma))) {
+	if (!zx_idm_tx_submit(adapter, skb, idm_port, ssid, is_l2)) {
 		skb_pull(skb, ETH_HLEN);
 		rcu_read_unlock();
 		return false;
 	}
 
-	{
-		struct sk_buff *free_list[64];
-		u32 freed = 0, fi;
-
-		spin_lock_bh(&adapter->idm_tx_lock);
-		if (adapter->idm_tx_pending >= 64)
-			freed = zx_idm_tx_reclaim_locked(adapter, free_list,
-							 ARRAY_SIZE(free_list));
-
-		if (unlikely(adapter->idm_tx_pending >= ZX_IDM_RING_LEN - 16)) {
-			adapter->idm_tx_full++;
-			spin_unlock_bh(&adapter->idm_tx_lock);
-			for (fi = 0; fi < freed; fi++)
-				napi_consume_skb(free_list[fi], 64);
-			dma_unmap_single(adapter->dev, dma, len, DMA_TO_DEVICE);
-			skb_pull(skb, ETH_HLEN);
-			rcu_read_unlock();
-			return false;
-		}
-
-		idx = adapter->idm_tx_prod & ZX_IDM_RING_MASK;
-		desc = adapter->idm_tx_ring + idx * 2;
-		desc[0] = cpu_to_le32((u32)dma);
-		desc[1] = cpu_to_le32((len & 0x3fff) |
-				      ((u32)(ssid & 0x7) << 28) |
-				      ((u32)(idm_port & 0x1) << 31));
-
-		adapter->idm_tx_skbs[idx] = skb;
-		adapter->idm_tx_dmas[idx] = dma;
-		adapter->idm_tx_lens[idx] = len;
-		adapter->idm_tx_prod++;
-		adapter->idm_tx_pending++;
-		adapter->idm_tx_unflushed++;
-
-		if (is_l2)
-			adapter->idm_tx_l2++;
-		else
-			adapter->idm_tx_l3++;
-
-		if (adapter->idm_tx_unflushed >= 64) {
-			dma_wmb();
-			writel(adapter->idm_tx_unflushed << 16,
-			       adapter->base + ZX_IDM_TX_DOORBELL);
-			adapter->idm_tx_unflushed = 0;
-		}
-		spin_unlock_bh(&adapter->idm_tx_lock);
-		for (fi = 0; fi < freed; fi++)
-			napi_consume_skb(free_list[fi], 64);
-	}
 	rcu_read_unlock();
 	return true;
 }

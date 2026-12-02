@@ -1,0 +1,48 @@
+From: Antigravity <dev@openwrt.org>
+Subject: [PATCH] wifi: mt76: optimize PL310 DMA sync lengths on TX and RX for ZX279128S/R
+
+On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
+1. TX (DL): IDM RX allocates page_pool buffers and only syncs the first
+   128 bytes for CPU header inspection, leaving bytes 128..1514 clean in
+   DRAM. When mac80211 uses HW 802.11 encap (IEEE80211_TX_CTL_HW_80211_ENCAP),
+   neither mac80211 nor mt76 modifies payload bytes past L2/L3/L4 headers.
+   Limit dma_map_single(..., DMA_TO_DEVICE) to 128 bytes (~12x fewer PL310
+   cache-line cleans).
+2. RX (UL / DL ACKs): mt76_dma_get_buf() unconditionally synced the full
+   SKB_WITH_OVERHEAD(q->buf_size) (1728 B = 54 PL310 lines) even for 66 B
+   TCP ACKs and short TX-free notifications. Sync only the actual DMA
+   packet length (*len).
+
+--- a/dma.c
++++ b/dma.c
+@@ -555,8 +555,14 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
+ 			*drop |= !!(buf1 & MT_DMA_CTL_WO_DROP);
+ #endif
+ 	} else {
++		int sync_len = SKB_WITH_OVERHEAD(q->buf_size);
++
++#ifdef CONFIG_ZX279128S_ETH
++		if (len && *len > 0 && *len < sync_len)
++			sync_len = *len;
++#endif
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+-				SKB_WITH_OVERHEAD(q->buf_size),
++				sync_len,
+ 				page_pool_get_dma_dir(q->page_pool));
+ 	}
+ 
+@@ -702,7 +708,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+ 		mt76_insert_hdr_pad(skb);
+ 
+ 	len = skb_headlen(skb);
+-	addr = dma_map_single(dev->dma_dev, skb->data, len, DMA_TO_DEVICE);
++#ifdef CONFIG_ZX279128S_ETH
++	if (skb->pp_recycle && !skb_is_nonlinear(skb) && len > 128 &&
++	    (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP))
++		addr = dma_map_single(dev->dma_dev, skb->data, 128, DMA_TO_DEVICE);
++	else
++#endif
++		addr = dma_map_single(dev->dma_dev, skb->data, len, DMA_TO_DEVICE);
+ 	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
+ 		goto free;
+ 

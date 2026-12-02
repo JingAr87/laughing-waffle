@@ -1,10 +1,10 @@
 From: Antigravity <dev@openwrt.org>
-Subject: [PATCH] wifi: mt76: add pre-GRO RX fast-path hook for ZX279128R IDM offload
+Subject: [PATCH] wifi: mt76: add pre-GRO RX fast-path hook for ZX279128S/R IDM offload
 
 Allow the built-in zx279128s-eth IDM offload engine to intercept confirmed
-L2 LAN unicast and PPE-offloaded L3 IPv4 SNAT frames in mt76_rx_complete()
+PPE-offloaded L3 IPv4 SNAT frames in mt76_rx_complete() outside dev->rx_lock
 before napi_gro_receive() coalesces them above 1500B MTU, and batch the
-IDM_TX_DOORBELL write once per NAPI burst.
+IDM_TX_DOORBELL write + TX reclaim once per NAPI burst.
 
 --- a/mac80211.c
 +++ b/mac80211.c
