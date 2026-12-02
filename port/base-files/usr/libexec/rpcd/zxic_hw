@@ -174,6 +174,49 @@ do_history() {
 	json_dump
 }
 
+update_wifi_leds() {
+	local mode="$1" dev2g="" dev56g="" cur="" line ch
+	# Detect live 2.4G and 5G/6G AP interface names (phy index increments on PCIe rebind)
+	while IFS= read -r line; do
+		case "$line" in
+			*"Interface "*) cur=$(echo "$line" | awk '{print $2}') ;;
+			*"channel "*)
+				if echo "$line" | grep -q "(24[0-9][0-9] MHz)"; then
+					[ -z "$dev2g" ] && dev2g="$cur"
+				elif echo "$line" | grep -qE "\((5[0-9]{3}|6[0-9]{3}) MHz\)"; then
+					[ -z "$dev56g" ] && dev56g="$cur"
+				fi
+				;;
+		esac
+	done <<EOF
+$(iw dev 2>/dev/null)
+EOF
+
+	set_netdev_led() {
+		local led="/sys/class/leds/$1" dev="$2"
+		[ -d "$led" ] || return
+		if [ -n "$dev" ]; then
+			echo netdev > "$led/trigger" 2>/dev/null
+			echo "$dev" > "$led/device_name" 2>/dev/null
+			echo 1 > "$led/link" 2>/dev/null
+			echo 1 > "$led/tx" 2>/dev/null
+			echo 1 > "$led/rx" 2>/dev/null
+		else
+			echo none > "$led/trigger" 2>/dev/null
+			echo 0 > "$led/brightness" 2>/dev/null
+		fi
+	}
+
+	set_netdev_led "f6600p:green:wlan" "$dev2g"
+	if [ "$mode" = "6g" ]; then
+		set_netdev_led "f6600p:green:wlan5g" ""
+		set_netdev_led "f6600p:red:wps" "$dev56g"
+	else
+		set_netdev_led "f6600p:red:wps" ""
+		set_netdev_led "f6600p:green:wlan5g" "$dev56g"
+	fi
+}
+
 do_switch_band() {
 	read -r input
 	json_load "$input"
@@ -231,6 +274,8 @@ do_switch_band() {
 			sleep 3
 		fi
 		wifi up
+		sleep 4
+		update_wifi_leds "$mode"
 	) >/dev/null 2>&1 &
 
 	json_init
