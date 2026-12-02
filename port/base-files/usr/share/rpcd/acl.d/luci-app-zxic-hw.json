@@ -1,0 +1,15 @@
+{
+	"luci-app-zxic-hw": {
+		"description": "Grant access to ZXIC hardware telemetry, firmware slot, and 5G/6G band switcher",
+		"read": {
+			"ubus": {
+				"zxic_hw": [ "status", "history" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"zxic_hw": [ "switch_band", "switch_fwslot" ]
+			}
+		}
+	}
+}

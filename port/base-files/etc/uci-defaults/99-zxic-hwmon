@@ -1,0 +1,4 @@
+#!/bin/sh
+/etc/init.d/zxic-hwmon enable 2>/dev/null || true
+/etc/init.d/zxic-hwmon start 2>/dev/null || true
+exit 0

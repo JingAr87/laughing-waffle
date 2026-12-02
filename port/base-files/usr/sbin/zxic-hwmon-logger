@@ -1,0 +1,32 @@
+#!/bin/sh
+# Lightweight RAM-only temperature history logger for ZXIC boards (since startup)
+HIST="/tmp/zxic_temp_history.csv"
+MAX_LINES=720
+INTERVAL=15
+
+read_temps() {
+	local soc="" w0="" w1="" h name t
+	[ -r /sys/class/thermal/thermal_zone0/temp ] && read -r soc < /sys/class/thermal/thermal_zone0/temp
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
+		read -r name < "$h/name"
+		read -r t < "$h/temp1_input"
+		case "$name" in
+			*phy0*) w0="$t" ;;
+			*phy1*) w1="$t" ;;
+			mt7915*|mt76*) [ -z "$w0" ] && w0="$t" || w1="$t" ;;
+		esac
+	done
+	local up
+	up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	echo "${up},${soc:-0},${w0:-0},${w1:-0}"
+}
+
+while true; do
+	read_temps >> "$HIST"
+	lines=$(wc -l < "$HIST" 2>/dev/null || echo 0)
+	if [ "$lines" -gt "$MAX_LINES" ]; then
+		tail -n "$MAX_LINES" "$HIST" > "${HIST}.tmp" && mv "${HIST}.tmp" "$HIST"
+	fi
+	sleep "$INTERVAL"
+done

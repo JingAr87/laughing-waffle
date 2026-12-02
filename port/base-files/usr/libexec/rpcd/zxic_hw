@@ -1,0 +1,281 @@
+#!/bin/sh
+# rpcd ubus backend for LuCI ZXIC Hardware Monitor & 5G/6G Band Switcher
+
+. /usr/share/libubox/jshn.sh
+
+EEPROM="/lib/firmware/mediatek/mt7916_eeprom.bin"
+HIST="/tmp/zxic_temp_history.csv"
+PCI_DEV="0000:01:00.0"
+
+find_dma_state() {
+	local f
+	for f in /sys/kernel/debug/*.ethernet/dma_state /sys/devices/platform/soc/*.ethernet/dma_state /sys/devices/platform/*.ethernet/dma_state; do
+		[ -r "$f" ] && { echo "$f"; return 0; }
+	done
+	return 1
+}
+
+read_hw_temps() {
+	SOC_MC=0; W0_MC=0; W1_MC=0
+	[ -r /sys/class/thermal/thermal_zone0/temp ] && read -r SOC_MC < /sys/class/thermal/thermal_zone0/temp
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
+		read -r name < "$h/name"
+		read -r t < "$h/temp1_input"
+		case "$name" in
+			*phy0*) W0_MC="$t" ;;
+			*phy1*) W1_MC="$t" ;;
+			mt7915*|mt76*) [ "$W0_MC" = "0" ] && W0_MC="$t" || W1_MC="$t" ;;
+		esac
+	done
+}
+
+do_status() {
+	read_hw_temps
+	local board up load1 load5 load15
+	board=$(cat /tmp/sysinfo/model 2>/dev/null || cat /tmp/sysinfo/board_name 2>/dev/null || echo "ZXIC")
+	up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	read -r load1 load5 load15 _ < /proc/loadavg
+
+	# Per-CPU ticks from /proc/stat
+	local c_tot c_0 c_1
+	c_tot=$(awk '/^cpu / {printf "%s %s %s %s %s %s %s %s",$2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat)
+	c_0=$(awk '/^cpu0 / {printf "%s %s %s %s %s %s %s %s",$2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat)
+	c_1=$(awk '/^cpu1 / {printf "%s %s %s %s %s %s %s %s",$2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat)
+
+	# IRQ counts per CPU
+	local idm0=0 idm1=0 wifi0=0 wifi1=0 eth0=0 eth1=0
+	eval "$(awk '
+		/zx279128s-idm/ { printf "idm0=%d idm1=%d\n", $2+0, $3+0 }
+		/mt7915e[^-]/ || /mt7915e$/ { w0+=$2; w1+=$3 }
+		/92000000\.ethernet/ { printf "eth0=%d eth1=%d\n", $2+0, $3+0 }
+		END { printf "wifi0=%d wifi1=%d\n", w0+0, w1+0 }
+	' /proc/interrupts)"
+
+	# IDM + PPE counters from dma_state
+	local ds ppe_active=0 ppe_flows=0 idm_rx=0 idm_rx_drop=0 idm_tx_l2=0 idm_tx_l3=0
+	local idm_tx_done=0 idm_tx_pend=0 idm_tx_full=0 tx_sub=0 hw_resets=0 idm_devs=""
+	ds=$(find_dma_state)
+	if [ -n "$ds" ]; then
+		eval "$(head -n 14 "$ds" | awk '
+			{
+				for (i=1; i<=NF; i++) {
+					if ($i ~ /^ppe_active=/) { sub(/^ppe_active=/, "", $i); printf "ppe_active=%d\n", $i+0 }
+					else if ($i ~ /^ppe_flows=/) { sub(/^ppe_flows=/, "", $i); printf "ppe_flows=%d\n", $i+0 }
+					else if ($i ~ /^idm_rx_pkts=/) { sub(/^idm_rx_pkts=/, "", $i); printf "idm_rx=%s\n", $i }
+					else if ($i ~ /^idm_rx_drop=/) { sub(/^idm_rx_drop=/, "", $i); printf "idm_rx_drop=%s\n", $i }
+					else if ($i ~ /^idm_tx_l2=/) { sub(/^idm_tx_l2=/, "", $i); printf "idm_tx_l2=%s\n", $i }
+					else if ($i ~ /^idm_tx_l3=/) { sub(/^idm_tx_l3=/, "", $i); printf "idm_tx_l3=%s\n", $i }
+					else if ($i ~ /^idm_tx_done=/) { sub(/^idm_tx_done=/, "", $i); printf "idm_tx_done=%s\n", $i }
+					else if ($i ~ /^idm_tx_pending=/) { sub(/^idm_tx_pending=/, "", $i); printf "idm_tx_pend=%d\n", $i+0 }
+					else if ($i ~ /^idm_tx_full=/) { sub(/^idm_tx_full=/, "", $i); printf "idm_tx_full=%s\n", $i }
+					else if ($i ~ /^tx_submitted=/) { sub(/^tx_submitted=/, "", $i); printf "tx_sub=%s\n", $i }
+					else if ($i ~ /^hw_resets=/) { sub(/^hw_resets=/, "", $i); printf "hw_resets=%d\n", $i+0 }
+				}
+			}
+		')"
+		idm_devs=$(grep '^idm_wifi_devs=' "$ds" | sed 's/^idm_wifi_devs=//' | sed 's/[[:space:]]*$//')
+	fi
+
+	# Firmware slot status
+	local fw_raw="" fw_active="unknown"
+	if [ -x /sbin/x3060z-fwslot ]; then
+		fw_raw=$(/sbin/x3060z-fwslot status 2>/dev/null)
+		case "$fw_raw" in
+			*BootImageNum=0x00000000*) fw_active="Slot 0 (OpenWrt)" ;;
+			*BootImageNum=0x00000001*) fw_active="Slot 1 (Stock)" ;;
+		esac
+	fi
+
+	# 5G / 6G band switcher state
+	local b6_sup=0 b6_en="N" ee_byte="" uci_band="" uci_ch="" uci_ht=""
+	if [ -f "$EEPROM" ] && [ -e /sys/module/mt7915e/parameters/enable_6ghz ]; then
+		b6_sup=1
+		read -r b6_en < /sys/module/mt7915e/parameters/enable_6ghz
+		ee_byte=$(hexdump -v -s 401 -n 1 -e '1/1 "0x%02x"' "$EEPROM" 2>/dev/null)
+	fi
+	uci_band=$(uci -q get wireless.radio1.band || echo "")
+	uci_ch=$(uci -q get wireless.radio1.channel || echo "")
+	uci_ht=$(uci -q get wireless.radio1.htmode || echo "")
+
+	json_init
+	json_add_string "board" "$board"
+	json_add_int "uptime" "$up"
+	json_add_string "loadavg" "$load1 $load5 $load15"
+
+	json_add_object "temps"
+	json_add_int "soc_mc" "$SOC_MC"
+	json_add_int "wifi0_mc" "$W0_MC"
+	json_add_int "wifi1_mc" "$W1_MC"
+	json_close_object
+
+	json_add_object "cpu"
+	json_add_string "total" "$c_tot"
+	json_add_string "cpu0" "$c_0"
+	json_add_string "cpu1" "$c_1"
+	json_close_object
+
+	json_add_object "irqs"
+	json_add_int "idm_cpu0" "$idm0"
+	json_add_int "idm_cpu1" "$idm1"
+	json_add_int "wifi_cpu0" "$wifi0"
+	json_add_int "wifi_cpu1" "$wifi1"
+	json_add_int "eth_cpu0" "$eth0"
+	json_add_int "eth_cpu1" "$eth1"
+	json_close_object
+
+	json_add_object "idm"
+	json_add_int "ppe_active" "$ppe_active"
+	json_add_int "ppe_flows" "$ppe_flows"
+	json_add_string "idm_rx_pkts" "$idm_rx"
+	json_add_string "idm_rx_drop" "$idm_rx_drop"
+	json_add_string "idm_tx_l2" "$idm_tx_l2"
+	json_add_string "idm_tx_l3" "$idm_tx_l3"
+	json_add_string "idm_tx_done" "$idm_tx_done"
+	json_add_int "idm_tx_pending" "$idm_tx_pend"
+	json_add_string "idm_tx_full" "$idm_tx_full"
+	json_add_string "tx_submitted" "$tx_sub"
+	json_add_int "hw_resets" "$hw_resets"
+	json_add_string "wifi_devs" "$idm_devs"
+	json_close_object
+
+	json_add_object "fwslot"
+	json_add_string "active" "$fw_active"
+	json_add_string "raw" "$fw_raw"
+	json_close_object
+
+	json_add_object "band6g"
+	json_add_boolean "supported" "$b6_sup"
+	json_add_string "enable_6ghz" "$b6_en"
+	json_add_string "eeprom_byte" "$ee_byte"
+	json_add_string "band" "$uci_band"
+	json_add_string "channel" "$uci_ch"
+	json_add_string "htmode" "$uci_ht"
+	json_close_object
+
+	json_dump
+}
+
+do_history() {
+	json_init
+	json_add_array "samples"
+	if [ -r "$HIST" ]; then
+		while IFS=, read -r up soc w0 w1; do
+			[ -n "$up" ] || continue
+			json_add_array ""
+			json_add_int "" "$up"
+			json_add_int "" "${soc:-0}"
+			json_add_int "" "${w0:-0}"
+			json_add_int "" "${w1:-0}"
+			json_close_array
+		done < "$HIST"
+	fi
+	json_close_array
+	json_dump
+}
+
+do_switch_band() {
+	read -r input
+	json_load "$input"
+	json_get_var mode mode
+
+	if [ ! -f "$EEPROM" ] || [ ! -e /sys/module/mt7915e/parameters/enable_6ghz ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "6 GHz band switching is not supported on this hardware"
+		json_dump
+		return
+	fi
+
+	if [ "$mode" != "5g" ] && [ "$mode" != "6g" ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid mode (expected 5g or 6g)"
+		json_dump
+		return
+	fi
+
+	# Run rebind asynchronously after 1s so ubus/HTTP response completes cleanly
+	(
+		sleep 1
+		if [ "$mode" = "6g" ]; then
+			printf '\xdb' | dd of="$EEPROM" bs=1 seek=401 count=1 conv=notrunc 2>/dev/null
+			echo 1 > /sys/module/mt7915e/parameters/enable_6ghz
+			uci set wireless.radio1.band='6g'
+			uci set wireless.radio1.channel='37'
+			uci set wireless.radio1.htmode='HE160'
+			# 6 GHz requires WPA3-SAE; save previous 5G encryption if not already sae
+			cur_enc=$(uci -q get wireless.default_radio1.encryption)
+			[ -n "$cur_enc" ] && [ "$cur_enc" != "sae" ] && uci set wireless.default_radio1.zxic_saved_enc="$cur_enc"
+			uci set wireless.default_radio1.encryption='sae'
+			cur_key=$(uci -q get wireless.default_radio1.key)
+			[ -z "$cur_key" ] && uci set wireless.default_radio1.key='12345678'
+			uci commit wireless
+		else
+			printf '\x5b' | dd of="$EEPROM" bs=1 seek=401 count=1 conv=notrunc 2>/dev/null
+			echo 0 > /sys/module/mt7915e/parameters/enable_6ghz
+			uci set wireless.radio1.band='5g'
+			uci set wireless.radio1.channel='36'
+			uci set wireless.radio1.htmode='HE160'
+			saved_enc=$(uci -q get wireless.default_radio1.zxic_saved_enc)
+			[ -n "$saved_enc" ] && uci set wireless.default_radio1.encryption="$saved_enc"
+			uci commit wireless
+		fi
+		sync
+		if [ -e "/sys/bus/pci/drivers/mt7915e/$PCI_DEV" ]; then
+			echo "$PCI_DEV" > /sys/bus/pci/drivers/mt7915e/unbind 2>/dev/null
+			sleep 1
+			echo "$PCI_DEV" > /sys/bus/pci/drivers/mt7915e/bind 2>/dev/null
+			sleep 3
+		fi
+		wifi reload
+	) >/dev/null 2>&1 &
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "message" "Switching radio1 to $mode (PCIe rebind + Wi-Fi reload in progress)..."
+	json_dump
+}
+
+do_switch_fwslot() {
+	read -r input
+	json_load "$input"
+	json_get_var slot slot
+
+	if [ ! -x /sbin/x3060z-fwslot ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "x3060z-fwslot not available"
+		json_dump
+		return
+	fi
+
+	if [ "$slot" != "openwrt" ] && [ "$slot" != "stock" ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid slot (expected openwrt or stock)"
+		json_dump
+		return
+	fi
+
+	out=$(/sbin/x3060z-fwslot switch "$slot" 2>&1)
+	rc=$?
+	json_init
+	json_add_boolean "ok" $((rc == 0 ? 1 : 0))
+	json_add_string "message" "$out"
+	json_dump
+}
+
+case "$1" in
+	list)
+		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" } }'
+		;;
+	call)
+		case "$2" in
+			status) do_status ;;
+			history) do_history ;;
+			switch_band) do_switch_band ;;
+			switch_fwslot) do_switch_fwslot ;;
+		esac
+		;;
+esac

@@ -1,0 +1,13 @@
+{
+	"admin/status/zxic_hw": {
+		"title": "ZXIC Hardware",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "status/zxic_hw"
+		},
+		"depends": {
+			"acl": [ "luci-app-zxic-hw" ]
+		}
+	}
+}
