@@ -223,12 +223,14 @@ do_switch_band() {
 		fi
 		sync
 		if [ -e "/sys/bus/pci/drivers/mt7915e/$PCI_DEV" ]; then
+			wifi down 2>/dev/null
+			sleep 1
 			echo "$PCI_DEV" > /sys/bus/pci/drivers/mt7915e/unbind 2>/dev/null
 			sleep 1
 			echo "$PCI_DEV" > /sys/bus/pci/drivers/mt7915e/bind 2>/dev/null
 			sleep 3
 		fi
-		wifi reload
+		wifi up
 	) >/dev/null 2>&1 &
 
 	json_init
