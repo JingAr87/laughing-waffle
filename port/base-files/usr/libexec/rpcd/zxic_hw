@@ -175,7 +175,7 @@ do_history() {
 }
 
 update_wifi_leds() {
-	local mode="$1" dev2g="" dev56g="" cur="" line ch
+	local mode="$1" dev2g="" dev56g="" cur="" line
 	# Detect live 2.4G and 5G/6G AP interface names (phy index increments on PCIe rebind)
 	while IFS= read -r line; do
 		case "$line" in
@@ -192,29 +192,42 @@ update_wifi_leds() {
 $(iw dev 2>/dev/null)
 EOF
 
-	set_netdev_led() {
-		local led="/sys/class/leds/$1" dev="$2"
-		[ -d "$led" ] || return
-		if [ -n "$dev" ]; then
-			echo netdev > "$led/trigger" 2>/dev/null
-			echo "$dev" > "$led/device_name" 2>/dev/null
-			echo 1 > "$led/link" 2>/dev/null
-			echo 1 > "$led/tx" 2>/dev/null
-			echo 1 > "$led/rx" 2>/dev/null
-		else
-			echo none > "$led/trigger" 2>/dev/null
-			echo 0 > "$led/brightness" 2>/dev/null
-		fi
-	}
-
-	set_netdev_led "f6600p:green:wlan" "$dev2g"
-	if [ "$mode" = "6g" ]; then
-		set_netdev_led "f6600p:green:wlan5g" ""
-		set_netdev_led "f6600p:red:wps" "$dev56g"
-	else
-		set_netdev_led "f6600p:red:wps" ""
-		set_netdev_led "f6600p:green:wlan5g" "$dev56g"
+	# Keep UCI /etc/config/system in sync so LuCI System -> LED Configuration
+	# can reassign any of led_wlan / led_wlan5g / led_wlan6g freely.
+	if [ -n "$dev2g" ] && uci -q get system.led_wlan >/dev/null; then
+		uci set system.led_wlan.dev="$dev2g"
 	fi
+
+	# Ensure led_wlan6g exists in UCI (defaulting to WPS red on F6600P; preserves user edits)
+	if ! uci -q get system.led_wlan6g >/dev/null && [ -d /sys/class/leds/f6600p:red:wps ]; then
+		uci set system.led_wlan6g='led'
+		uci set system.led_wlan6g.name='Wi-Fi 6G'
+		uci set system.led_wlan6g.sysfs='f6600p:red:wps'
+		uci set system.led_wlan6g.mode='link tx rx'
+	fi
+
+	if [ "$mode" = "6g" ]; then
+		if uci -q get system.led_wlan5g >/dev/null; then
+			uci set system.led_wlan5g.trigger='none'
+			uci set system.led_wlan5g.default='0'
+		fi
+		if uci -q get system.led_wlan6g >/dev/null; then
+			uci set system.led_wlan6g.trigger='netdev'
+			[ -n "$dev56g" ] && uci set system.led_wlan6g.dev="$dev56g"
+		fi
+	else
+		if uci -q get system.led_wlan6g >/dev/null; then
+			uci set system.led_wlan6g.trigger='none'
+			uci set system.led_wlan6g.default='0'
+		fi
+		if uci -q get system.led_wlan5g >/dev/null; then
+			uci set system.led_wlan5g.trigger='netdev'
+			[ -n "$dev56g" ] && uci set system.led_wlan5g.dev="$dev56g"
+		fi
+	fi
+
+	uci commit system
+	/etc/init.d/led restart 2>/dev/null || true
 }
 
 do_switch_band() {
