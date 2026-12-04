@@ -27,6 +27,22 @@ done
 echo 0 > /sys/bus/pci/drivers_autoprobe
 modprobe mt7915e || log "modprobe failed rc=$?"
 
+# Restore 5G/6G mode from UCI before binding mt7915e so 6 GHz survives cold boots
+uci_band=$(uci -q get wireless.radio1.band 2>/dev/null)
+if [ -e /sys/module/mt7915e/parameters/enable_6ghz ]; then
+	if [ "$uci_band" = "6g" ]; then
+		ee="/lib/firmware/mediatek/mt7916_eeprom.bin"
+		if [ -w "$ee" ]; then
+			b191=$(dd if="$ee" bs=1 skip=401 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+			[ "$b191" = "db" ] || printf '\xdb' | dd of="$ee" bs=1 seek=401 count=1 conv=notrunc 2>/dev/null
+		fi
+		echo 1 > /sys/module/mt7915e/parameters/enable_6ghz
+		log "restored 6 GHz mode (enable_6ghz=1) before PCIe bind"
+	elif [ "$uci_band" = "5g" ]; then
+		echo 0 > /sys/module/mt7915e/parameters/enable_6ghz
+	fi
+fi
+
 # Bind primary PCIe function (0x7906 for MT7916AN, 0x7915 for MT7905DAN/MT7915)
 for d in /sys/bus/pci/devices/*; do
 	devid="$(cat "$d/device" 2>/dev/null)"
@@ -50,5 +66,44 @@ if [ -w /sys/kernel/debug/ieee80211/phy0/mt76/sys_recovery ] && grep -qs 0x7915 
 fi
 
 # Reload fw4 after netifd creates phy0-ap0/phy1-ap0 so both Wi-Fi interfaces
-# are added to the nftables flowtable (S19firewall runs before deferred Wi-Fi bind).
-(sleep 12; /etc/init.d/firewall reload >/dev/null 2>&1) &
+# are added to the nftables flowtable (S19firewall runs before deferred Wi-Fi bind),
+# and sync UCI LED dev names in case phy indices changed on cold boot vs PCIe rebind.
+(
+	sleep 12
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	dev2g=""
+	dev56g=""
+	cur=""
+	while IFS= read -r line; do
+		case "$line" in
+			*"Interface "*) cur=$(echo "$line" | awk '{print $2}') ;;
+			*"channel "*)
+				if echo "$line" | grep -q "(24[0-9][0-9] MHz)"; then
+					[ -z "$dev2g" ] && dev2g="$cur"
+				elif echo "$line" | grep -qE "\((5[0-9]{3}|6[0-9]{3}) MHz\)"; then
+					[ -z "$dev56g" ] && dev56g="$cur"
+				fi
+				;;
+		esac
+	done <<EOF
+$(iw dev 2>/dev/null)
+EOF
+	changed=0
+	if [ -n "$dev2g" ] && [ "$(uci -q get system.led_wlan.dev)" != "$dev2g" ] && uci -q get system.led_wlan >/dev/null; then
+		uci set system.led_wlan.dev="$dev2g"
+		changed=1
+	fi
+	if [ -n "$dev56g" ]; then
+		if [ "$uci_band" = "6g" ] && uci -q get system.led_wlan6g >/dev/null && [ "$(uci -q get system.led_wlan6g.dev)" != "$dev56g" ]; then
+			uci set system.led_wlan6g.dev="$dev56g"
+			changed=1
+		elif [ "$uci_band" != "6g" ] && uci -q get system.led_wlan5g >/dev/null && [ "$(uci -q get system.led_wlan5g.dev)" != "$dev56g" ]; then
+			uci set system.led_wlan5g.dev="$dev56g"
+			changed=1
+		fi
+	fi
+	if [ "$changed" = "1" ]; then
+		uci commit system
+		/etc/init.d/led restart >/dev/null 2>&1 || true
+	fi
+) &
