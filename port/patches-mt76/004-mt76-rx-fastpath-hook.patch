@@ -1,14 +1,20 @@
 From: Antigravity <dev@openwrt.org>
-Subject: [PATCH] wifi: mt76: add pre-GRO RX fast-path hook for ZX279128S/R IDM offload
+Subject: [PATCH] wifi: mt76: add pre-mac80211 & pre-GRO RX fast-path hooks for ZX279128S/R IDM offload
 
-Allow the built-in zx279128s-eth IDM offload engine to intercept confirmed
-PPE-offloaded L3 IPv4 SNAT frames in mt76_rx_complete() outside dev->rx_lock
-before napi_gro_receive() coalesces them above 1500B MTU, and batch the
-IDM_TX_DOORBELL write + TX reclaim once per NAPI burst.
+Allow the built-in zx279128s-eth IDM offload engine to:
+1. Run mt76_check_ccmp_pn() once per RX frame, unpack A-MSDU frag_list, and
+   intercept confirmed PPE-offloaded HW-decrypted 802.3 UL frames in
+   mt76_rx_complete() AFTER A-MPDU reorder and BEFORE spin_lock(&dev->rx_lock)
+   / ieee80211_rx_list(), submitting the whole NAPI burst under a single
+   idm_tx_lock and single IDM_TX_DOORBELL write.
+2. Perform lazy tail dma_sync_single_for_cpu() for non-offloaded frames that
+   received a 256B header-only RX sync in mt76_dma_get_buf().
+3. Keep the post-mac80211 pre-GRO hook (zx_idm_wifi_rx) to learn STA MACs on
+   initial control frames and catch any remaining L3 UL frames.
 
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,26 @@
  #include <linux/sched.h>
  #include <linux/of.h>
  #include "mt76.h"
@@ -16,21 +22,83 @@ IDM_TX_DOORBELL write + TX reclaim once per NAPI burst.
 +#ifdef CONFIG_ZX279128S_ETH
 +extern bool zx_idm_wifi_rx(struct sk_buff *skb);
 +extern void zx_idm_wifi_rx_flush(void);
++extern bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch);
++extern void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch);
++
++static inline void mt76_zxic_sync_rx_tail(struct mt76_dev *dev,
++					  struct sk_buff *skb)
++{
++	if (skb->pp_recycle && !skb_is_nonlinear(skb) && skb->len > 128) {
++		struct page *page = virt_to_head_page(skb->head);
++		unsigned int off = skb->data - (unsigned char *)page_address(page);
++
++		dma_sync_single_for_cpu(dev->dma_dev,
++					page_pool_get_dma_addr(page) + off + 128,
++					skb->len - 128, DMA_FROM_DEVICE);
++	}
++}
 +#endif
  
  #define CHAN2G(_idx, _freq) {			\
  	.band = NL80211_BAND_2GHZ,		\
-@@ -1548,6 +1553,9 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+@@ -1548,13 +1568,56 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  	struct ieee80211_sta *sta;
  	struct ieee80211_hw *hw;
  	struct sk_buff *skb, *tmp;
 +#ifdef CONFIG_ZX279128S_ETH
++	struct sk_buff_head idm_batch, remaining;
 +	bool idm_flushed = false;
 +#endif
  	LIST_HEAD(list);
  
++#ifdef CONFIG_ZX279128S_ETH
++	__skb_queue_head_init(&idm_batch);
++	__skb_queue_head_init(&remaining);
++	while ((skb = __skb_dequeue(frames)) != NULL) {
++		struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
++		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
++		bool ok_8023;
++
++		mt76_check_ccmp_pn(skb);
++		skb_shinfo(skb)->frag_list = NULL;
++		ok_8023 = napi &&
++			  (status->flag & RX_FLAG_8023) &&
++			  !(status->flag & RX_FLAG_ONLY_MONITOR) &&
++			  status->wcid && status->wcid->sta;
++
++		if (!ok_8023 || !zx_idm_wifi_rx_8023(skb, &idm_batch)) {
++			mt76_zxic_sync_rx_tail(dev, skb);
++			__skb_queue_tail(&remaining, skb);
++		}
++
++		while (nskb) {
++			skb = nskb;
++			nskb = nskb->next;
++			skb->next = NULL;
++			if (!ok_8023 || !zx_idm_wifi_rx_8023(skb, &idm_batch)) {
++				mt76_zxic_sync_rx_tail(dev, skb);
++				__skb_queue_tail(&remaining, skb);
++			}
++		}
++	}
++	skb_queue_splice_init(&remaining, frames);
++	if (!skb_queue_empty(&idm_batch))
++		zx_idm_wifi_rx_submit_batch(&idm_batch);
++	if (skb_queue_empty(frames))
++		return;
++#endif
++
  	spin_lock(&dev->rx_lock);
-@@ -1578,8 +1586,18 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 	while ((skb = __skb_dequeue(frames)) != NULL) {
+ 		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
+ 
++#ifndef CONFIG_ZX279128S_ETH
+ 		mt76_check_ccmp_pn(skb);
++#endif
+ 		skb_shinfo(skb)->frag_list = NULL;
+ 		mt76_rx_convert(dev, skb, &hw, &sta);
+ 		ieee80211_rx_list(hw, sta, skb, &list);
+@@ -1578,8 +1641,18 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
  
  	list_for_each_entry_safe(skb, tmp, &list, list) {
  		skb_list_del_init(skb);

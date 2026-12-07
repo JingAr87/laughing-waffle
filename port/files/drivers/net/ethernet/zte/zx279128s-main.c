@@ -365,7 +365,10 @@ static int zx_tm_read0(struct zx_eth_adapter *adapter, u32 table, u32 index,
 static int zx_tm_init(struct zx_eth_adapter *adapter)
 {
 	static const u32 queue[4] = { 0x00800400, 0, 0, 0 };
-	static const u32 red[4] = { 0x00200020, 0, 0, 0 };
+	/* Stock tm_128s.ko tm_pon_tm_red_initial(): in_buffer_queue_cfg
+	 * reserved=32, shared=512 (32 | (512 << 13) = 0x00400020).
+	 */
+	static const u32 red[4] = { 0x00400020, 0, 0, 0 };
 	static const u32 scheduler[4] = {
 		0xff803fff, 0x0100ff80, 0x00100200, 32
 	};
@@ -401,6 +404,16 @@ static int zx_tm_init(struct zx_eth_adapter *adapter)
 		if (ret)
 			return ret;
 	}
+	/* Stock tm_128s.ko tm_pon_tm_red_initial(): enable shared output
+	 * buffer pool (open_out_en | trap_color_en | share_mode | out_en = 0x1e,
+	 * preserving upper bits including bit 7 on ZX279128S) and set
+	 * in_share_max=1023, up_out_share_max=16383.  Without this, bursty
+	 * IDM TX (Wi-Fi UL) suffers silent TM RED drops (~1-4.5%) at 0x344218.
+	 */
+	writel((readl(adapter->base + ZX_TM_BASE + 0x4004) & ~0x1fU) | 0x1eU,
+	       adapter->base + ZX_TM_BASE + 0x4004);
+	writel(0x3ff, adapter->base + ZX_TM_BASE + 0x4040);
+	writel(0x3fff, adapter->base + ZX_TM_BASE + 0x4074);
 	return 0;
 }
 

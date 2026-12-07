@@ -454,6 +454,8 @@ struct zx_eth_adapter {
 	struct {
 		u8			mac[ETH_ALEN];
 		u8			valid;
+		u8			idm_port;
+		u8			ssid;
 		struct net_device	*dev;
 	} idm_sta_tab[ZX_IDM_MAC_BUCKETS];
 	struct {
@@ -469,6 +471,7 @@ struct zx_eth_adapter {
 	u32			idm_rx_nomap;
 	u32			idm_tx_l2;
 	u32			idm_tx_l3;
+	u32			idm_tx_8023;
 	u32			idm_tx_done;
 	u32			idm_tx_full;
 	u32			idm_cpu_fallback;
@@ -520,5 +523,7 @@ struct net_device *zx_idm_resolve_cpu_dev(struct zx_eth_adapter *adapter,
 void zx_idm_debugfs_show(struct zx_eth_adapter *adapter, struct seq_file *s);
 bool zx_idm_wifi_rx(struct sk_buff *skb);
 void zx_idm_wifi_rx_flush(void);
+bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch);
+void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch);
 
 #endif

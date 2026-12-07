@@ -10,12 +10,14 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
    cache-line cleans).
 2. RX (UL / DL ACKs): mt76_dma_get_buf() unconditionally synced the full
    SKB_WITH_OVERHEAD(q->buf_size) (1728 B = 54 PL310 lines) even for 66 B
-   TCP ACKs and short TX-free notifications. Sync only the actual DMA
-   packet length (*len).
+   TCP ACKs and short TX-free notifications. Sync only *len, and for data
+   RX queues (MT_RXQ_MAIN / MT_RXQ_BAND1) cap the initial sync to 256 B
+   (RXD + L2/L3/L4 headers); non-offloaded frames sync their payload tail
+   lazily in mt76_rx_complete() before entering mac80211.
 
 --- a/dma.c
 +++ b/dma.c
-@@ -555,8 +555,14 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
+@@ -555,8 +555,17 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
  			*drop |= !!(buf1 & MT_DMA_CTL_WO_DROP);
  #endif
  	} else {
@@ -24,6 +26,9 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
 +#ifdef CONFIG_ZX279128S_ETH
 +		if (len && *len > 0 && *len < sync_len)
 +			sync_len = *len;
++		if ((!more || !*more) && sync_len > 256 &&
++		    (q == &dev->q_rx[MT_RXQ_MAIN] || q == &dev->q_rx[MT_RXQ_BAND1]))
++			sync_len = 256;
 +#endif
  		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
 -				SKB_WITH_OVERHEAD(q->buf_size),
@@ -31,7 +36,7 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
  				page_pool_get_dma_dir(q->page_pool));
  	}
  
-@@ -702,7 +708,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -702,7 +711,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  		mt76_insert_hdr_pad(skb);
  
  	len = skb_headlen(skb);

@@ -256,16 +256,20 @@ static __maybe_unused bool zx_idm_is_lan_mac(struct zx_eth_adapter *adapter, con
 }
 
 static void zx_idm_learn_sta_mac(struct zx_eth_adapter *adapter, const u8 *mac,
-				 struct net_device *dev)
+				 struct net_device *dev, u8 idm_port, u8 ssid)
 {
 	u8 h = zx_idm_mac_hash(mac);
 
 	if (READ_ONCE(adapter->idm_sta_tab[h].valid) &&
 	    READ_ONCE(adapter->idm_sta_tab[h].dev) == dev &&
+	    READ_ONCE(adapter->idm_sta_tab[h].idm_port) == idm_port &&
+	    READ_ONCE(adapter->idm_sta_tab[h].ssid) == ssid &&
 	    ether_addr_equal(adapter->idm_sta_tab[h].mac, mac))
 		return;
 	ether_addr_copy(adapter->idm_sta_tab[h].mac, mac);
 	WRITE_ONCE(adapter->idm_sta_tab[h].dev, dev);
+	WRITE_ONCE(adapter->idm_sta_tab[h].idm_port, idm_port);
+	WRITE_ONCE(adapter->idm_sta_tab[h].ssid, ssid);
 	smp_wmb();
 	WRITE_ONCE(adapter->idm_sta_tab[h].valid, 1);
 }
@@ -536,7 +540,7 @@ bool zx_idm_wifi_rx(struct sk_buff *skb)
 	}
 
 	eth = eth_hdr(skb);
-	zx_idm_learn_sta_mac(adapter, eth->h_source, skb->dev);
+	zx_idm_learn_sta_mac(adapter, eth->h_source, skb->dev, idm_port, ssid);
 
 	/* Keep broadcast/multicast on normal Linux stack */
 	if (unlikely(is_multicast_ether_addr(eth->h_dest))) {
@@ -587,6 +591,163 @@ void zx_idm_wifi_rx_flush(void)
 	rcu_read_unlock();
 }
 EXPORT_SYMBOL_GPL(zx_idm_wifi_rx_flush);
+
+struct zx_idm_batch_cb {
+	dma_addr_t dma;
+	u8 idm_port;
+	u8 ssid;
+};
+
+/* Pre-mac80211 / pre-rx_lock fastpath for HW-decrypted 802.3 UL frames.
+ * Called from mt76_rx_complete() AFTER A-MPDU reorder and BEFORE
+ * spin_lock(&dev->rx_lock), completely bypassing ieee80211_rx_list().
+ */
+bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch)
+{
+	struct zx_eth_adapter *adapter;
+	struct zx_idm_batch_cb *cb;
+	const struct ethhdr *eth;
+	u8 h, idm_port, ssid;
+
+	if (unlikely(skb_is_nonlinear(skb) ||
+		     skb->len < ETH_HLEN + sizeof(struct iphdr) ||
+		     skb->len > 1518))
+		return false;
+
+	eth = (const struct ethhdr *)skb->data;
+	if (eth->h_proto != htons(ETH_P_IP))
+		return false;
+
+	rcu_read_lock();
+	adapter = rcu_dereference(zx_idm_active_adapter);
+	if (unlikely(!adapter || !READ_ONCE(adapter->idm_br_mac_valid))) {
+		rcu_read_unlock();
+		return false;
+	}
+
+	if (!ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
+		rcu_read_unlock();
+		return false;
+	}
+
+	h = zx_idm_mac_hash(eth->h_source);
+	if (unlikely(!READ_ONCE(adapter->idm_sta_tab[h].valid))) {
+		rcu_read_unlock();
+		return false;
+	}
+	smp_rmb();
+	if (unlikely(!ether_addr_equal(adapter->idm_sta_tab[h].mac,
+				       eth->h_source))) {
+		rcu_read_unlock();
+		return false;
+	}
+	idm_port = READ_ONCE(adapter->idm_sta_tab[h].idm_port);
+	ssid = READ_ONCE(adapter->idm_sta_tab[h].ssid);
+
+	if (!zx_idm_check_l3_ul_raw(adapter, skb->data + ETH_HLEN,
+				    skb->len - ETH_HLEN)) {
+		rcu_read_unlock();
+		return false;
+	}
+	rcu_read_unlock();
+
+	cb = (struct zx_idm_batch_cb *)skb->cb;
+	cb->idm_port = idm_port;
+	cb->ssid = ssid;
+	__skb_queue_tail(batch, skb);
+	return true;
+}
+EXPORT_SYMBOL_GPL(zx_idm_wifi_rx_8023);
+
+void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch)
+{
+	struct zx_eth_adapter *adapter;
+	struct sk_buff *free_list[64];
+	struct sk_buff_head mapped;
+	struct sk_buff *skb;
+	u32 freed = 0, fi;
+
+	__skb_queue_head_init(&mapped);
+
+	rcu_read_lock();
+	adapter = rcu_dereference(zx_idm_active_adapter);
+	if (unlikely(!adapter)) {
+		rcu_read_unlock();
+		__skb_queue_purge(batch);
+		return;
+	}
+
+	/* Map DMA outside idm_tx_lock so CPU1 zx_idm_poll() is never stalled */
+	while ((skb = __skb_dequeue(batch)) != NULL) {
+		struct zx_idm_batch_cb *cb = (struct zx_idm_batch_cb *)skb->cb;
+		unsigned int len = skb->len;
+		dma_addr_t dma;
+
+		dma = dma_map_single(adapter->dev, skb->data,
+				     (skb->pp_recycle && len > 128) ? 128 : len,
+				     DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(adapter->dev, dma))) {
+			dev_kfree_skb_any(skb);
+			continue;
+		}
+		cb->dma = dma;
+		__skb_queue_tail(&mapped, skb);
+	}
+
+	if (unlikely(skb_queue_empty(&mapped))) {
+		rcu_read_unlock();
+		return;
+	}
+
+	spin_lock_bh(&adapter->idm_tx_lock);
+	if (unlikely(adapter->idm_tx_pending >= 1024))
+		freed = zx_idm_tx_reclaim_locked(adapter, free_list,
+						 ARRAY_SIZE(free_list));
+
+	while ((skb = __skb_dequeue(&mapped)) != NULL) {
+		struct zx_idm_batch_cb *cb = (struct zx_idm_batch_cb *)skb->cb;
+		unsigned int len = skb->len;
+		u32 idx;
+		__le32 *desc;
+
+		if (unlikely(adapter->idm_tx_pending >= ZX_IDM_RING_LEN - 16)) {
+			adapter->idm_tx_full++;
+			dma_unmap_single(adapter->dev, cb->dma, len,
+					 DMA_TO_DEVICE);
+			dev_kfree_skb_any(skb);
+			continue;
+		}
+
+		idx = adapter->idm_tx_prod & ZX_IDM_RING_MASK;
+		desc = adapter->idm_tx_ring + idx * 2;
+		desc[0] = cpu_to_le32((u32)cb->dma);
+		desc[1] = cpu_to_le32((len & 0x3fff) |
+				      ((u32)(cb->ssid & 0x7) << 28) |
+				      ((u32)(cb->idm_port & 0x1) << 31));
+
+		adapter->idm_tx_skbs[idx] = skb;
+		adapter->idm_tx_dmas[idx] = cb->dma;
+		adapter->idm_tx_lens[idx] = len;
+		adapter->idm_tx_prod++;
+		adapter->idm_tx_pending++;
+		adapter->idm_tx_unflushed++;
+		adapter->idm_tx_l3++;
+		adapter->idm_tx_8023++;
+	}
+
+	if (adapter->idm_tx_unflushed) {
+		dma_wmb();
+		writel(adapter->idm_tx_unflushed << 16,
+		       adapter->base + ZX_IDM_TX_DOORBELL);
+		adapter->idm_tx_unflushed = 0;
+	}
+	spin_unlock_bh(&adapter->idm_tx_lock);
+	rcu_read_unlock();
+
+	for (fi = 0; fi < freed; fi++)
+		napi_consume_skb(free_list[fi], 64);
+}
+EXPORT_SYMBOL_GPL(zx_idm_wifi_rx_submit_batch);
 
 /* ---- IDM RX refill & NAPI poll (Switch/PPE -> IDM RX -> Wi-Fi TX) ---- */
 
@@ -967,8 +1128,8 @@ void zx_idm_debugfs_show(struct zx_eth_adapter *adapter, struct seq_file *s)
 		   adapter->idm_rx_pkts, adapter->idm_rx_drop,
 		   adapter->idm_rx_bcmc_drop, adapter->idm_rx_nomap,
 		   readl(adapter->base + ZX_IDM_RX_AVAIL_CNT) & 0xffff);
-	seq_printf(s, "idm_tx_l2=%u idm_tx_l3=%u idm_tx_done=%u idm_tx_pending=%u idm_tx_full=%u idm_hw_tx_done=%u idm_cpu_fb=%u\n",
-		   adapter->idm_tx_l2, adapter->idm_tx_l3,
+	seq_printf(s, "idm_tx_l2=%u idm_tx_l3=%u idm_tx_8023=%u idm_tx_done=%u idm_tx_pending=%u idm_tx_full=%u idm_hw_tx_done=%u idm_cpu_fb=%u\n",
+		   adapter->idm_tx_l2, adapter->idm_tx_l3, adapter->idm_tx_8023,
 		   adapter->idm_tx_done, adapter->idm_tx_pending,
 		   adapter->idm_tx_full,
 		   readl(adapter->base + ZX_IDM_TX_DONE_CNT) & 0xffff,

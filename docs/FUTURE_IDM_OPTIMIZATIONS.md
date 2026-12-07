@@ -10,6 +10,7 @@
 | **OpenWrt `v2.0.1` (`HE80`)** | `476 Mbps` avg / `589 Mbps` peak | `440 Mbps` | Full WAN ↔ Wi-Fi HW PPE + IDM (`0` drops, `0` resets) |
 | **OpenWrt `v2.0.1` (`HE160`, AX210)** | `579 Mbps` avg / `700 Mbps` peak | `414 Mbps` | `600–700 Mbps` DL on 160 MHz phone |
 | **OpenWrt `v2.1` (`HE160`, AX210)** | **`780–888 Mbps`** (`+200–309 Mbps`!) | `370 Mbps` (`0` GMAC load) | `005` 128 B DL + exact-len RX PL310 sync, 128 B UL sync, CPU 1 TX reclaim, `pack_f6600p.py -m none` |
+| **OpenWrt `v2.2` (`HE160`, AX210)** | **`760–888 Mbps`** | **`708 Mbps`** (`+338 Mbps`!) | Pre-`mac80211`/`rx_lock` 802.3 batched UL (`zx_idm_wifi_rx_8023`), 256 B lazy-tail UL RX sync, stock `tm_pon_tm_red_initial()` (`0x344004 |= 0x1e`, `0x344040=0x3ff`, `0x344074=0x3fff`, Table 2 `0x00400020`) → `0` RED drops |
 | **Stock `V9.1.10P2N7` (`HE160`, AX210)** | `940 Mbps` (1-port) / `1.76 Gbps` (2-port) | `902 Mbps` (1-port) / `1.08 Gbps` (2-port) | Proprietary `mt_wifi` + `wfwd.ko` (`sk_buff` + dual-core pipeline + batched TX) |
 
 ## Stock `wfwd.ko` / `plat-zxic_128s.ko` / `mt7916_ap.ko` Architecture Findings (`2026-12-02` RE)
