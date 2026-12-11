@@ -1,0 +1,529 @@
+--- a/mt76.h
++++ b/mt76.h
+@@ -484,6 +484,7 @@
+ 
+ 	u8 qid;
+ 	u8 phy_idx;
++	u8 zxic_page;
+ };
+ 
+ struct mt76_rx_tid {
+@@ -1842,7 +1843,12 @@
+ 	return hw;
+ }
+ 
++struct mt76_txwi_cache *mt76_get_txwi(struct mt76_dev *dev);
+ void mt76_put_txwi(struct mt76_dev *dev, struct mt76_txwi_cache *t);
++int mt76_dma_tx_queue_zxic(struct mt76_dev *dev, struct mt76_queue *q,
++			   struct mt76_txwi_cache *t, dma_addr_t dma,
++			   u32 len);
++void mt76_dma_kick_queue_zxic(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_put_rxwi(struct mt76_dev *dev, struct mt76_txwi_cache *t);
+ struct mt76_txwi_cache *mt76_get_rxwi(struct mt76_dev *dev);
+ void mt76_free_pending_rxwi(struct mt76_dev *dev);
+--- a/dma.c
++++ b/dma.c
+@@ -79,7 +79,7 @@
+ 	return t;
+ }
+ 
+-static struct mt76_txwi_cache *
++struct mt76_txwi_cache *
+ mt76_get_txwi(struct mt76_dev *dev)
+ {
+ 	struct mt76_txwi_cache *t = __mt76_get_txwi(dev);
+@@ -102,6 +102,8 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_get_rxwi);
+ 
++EXPORT_SYMBOL_GPL(mt76_get_txwi);
++
+ void
+ mt76_put_txwi(struct mt76_dev *dev, struct mt76_txwi_cache *t)
+ {
+@@ -828,6 +830,40 @@
+ 	return frames;
+ }
+ 
++int mt76_dma_tx_queue_zxic(struct mt76_dev *dev, struct mt76_queue *q,
++			   struct mt76_txwi_cache *t, dma_addr_t dma,
++			   u32 len)
++{
++	struct mt76_queue_buf buf[2] = {
++		{ .addr = t->dma_addr, .len = dev->drv->txwi_size, .skip_unmap = true },
++		{ .addr = dma, .len = 72, .skip_unmap = true },
++	};
++	int ret;
++
++	spin_lock_bh(&q->lock);
++	if (unlikely(q->queued + 2 >= q->ndesc - 1)) {
++		spin_unlock_bh(&q->lock);
++		mt76_dma_tx_cleanup(dev, q, false);
++		spin_lock_bh(&q->lock);
++		if (unlikely(q->queued + 2 >= q->ndesc - 1)) {
++			spin_unlock_bh(&q->lock);
++			return -ENOMEM;
++		}
++	}
++	ret = mt76_dma_add_buf(dev, q, buf, 2, 0, NULL, t);
++	spin_unlock_bh(&q->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt76_dma_tx_queue_zxic);
++
++void mt76_dma_kick_queue_zxic(struct mt76_dev *dev, struct mt76_queue *q)
++{
++	spin_lock_bh(&q->lock);
++	mt76_dma_kick_queue(dev, q);
++	spin_unlock_bh(&q->lock);
++}
++EXPORT_SYMBOL_GPL(mt76_dma_kick_queue_zxic);
++
+ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
+ 		     bool allow_direct)
+ {
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1177,6 +1177,10 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac2_tx_check_aggr);
+ 
++#ifdef CONFIG_ZX279128S_ETH
++extern void zx_idm_rx_page_recycle(struct page *page);
++#endif
++
+ void mt76_connac2_txwi_free(struct mt76_dev *dev, struct mt76_txwi_cache *t,
+ 			    struct ieee80211_sta *sta,
+ 			    struct list_head *free_list)
+@@ -1185,6 +1189,17 @@
+ 	__le32 *txwi;
+ 	u16 wcid_idx;
+ 
++#ifdef CONFIG_ZX279128S_ETH
++	if (t->zxic_page) {
++		struct page *p = t->ptr;
++		t->ptr = NULL;
++		t->zxic_page = 0;
++		if (p)
++			zx_idm_rx_page_recycle(p);
++		mt76_put_txwi(dev, t);
++		return;
++	}
++#endif
+ 	mt76_connac_txp_skb_unmap(dev, t);
+ 	if (!t->skb)
+ 		goto out;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -255,6 +255,22 @@
+ #endif
+ };
+ 
++#ifdef CONFIG_ZX279128S_ETH
++struct mt7915_zxic_sta {
++	u8 mac[ETH_ALEN];
++	u8 valid;
++	u8 has_key;
++	u8 wmm;
++	u8 band_idx;
++	u8 omac_idx;
++	u8 wmm_idx;
++	u8 bss_idx;
++	u8 ba_tid_mask;
++	unsigned long last_slow_jiffies;
++	struct mt76_wcid *wcid;
++};
++#endif
++
+ struct mt7915_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+@@ -294,6 +310,10 @@
+ 	} recovery;
+ 
+ 	/* protects coredump data */
++#ifdef CONFIG_ZX279128S_ETH
++	struct mt7915_zxic_sta zxic_sta_tab[256];
++	u8 zxic_kick_mask;
++#endif
+ 	struct mutex dump_mutex;
+ #ifdef CONFIG_DEV_COREDUMP
+ 	struct {
+@@ -667,6 +687,17 @@
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir);
+ #endif
++#ifdef CONFIG_ZX279128S_ETH
++void mt7915_zxic_sta_add(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			 struct ieee80211_sta *sta);
++void mt7915_zxic_sta_remove(struct mt7915_dev *dev, struct ieee80211_sta *sta);
++void mt7915_zxic_sta_key(struct mt7915_dev *dev, struct ieee80211_sta *sta,
++			 bool set);
++void mt7915_zxic_sta_ba(struct mt7915_dev *dev, struct ieee80211_sta *sta,
++			u16 tid, bool active);
++void mt7915_zxic_wed_init(struct mt7915_dev *dev);
++void mt7915_zxic_wed_exit(struct mt7915_dev *dev);
++#endif
+ int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
+ 			 bool pci, int *irq);
+ 
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -424,9 +424,18 @@
+ 
+ 	if (cmd == SET_KEY) {
+ 		*wcid_keyidx = idx;
++#ifdef CONFIG_ZX279128S_ETH
++		if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++			mt7915_zxic_sta_key(dev, sta, true);
++#endif
+ 	} else {
+-		if (idx == *wcid_keyidx)
++		if (idx == *wcid_keyidx) {
+ 			*wcid_keyidx = -1;
++#ifdef CONFIG_ZX279128S_ETH
++			if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++				mt7915_zxic_sta_key(dev, sta, false);
++#endif
++		}
+ 		goto out;
+ 	}
+ 
+@@ -802,6 +811,9 @@
+ 						  IEEE80211_DEFAULT_AIRTIME_WEIGHT);
+ 	}
+ 
++#ifdef CONFIG_ZX279128S_ETH
++	mt7915_zxic_sta_add(dev, vif, sta);
++#endif
+ 	return 0;
+ }
+ 
+@@ -910,6 +922,9 @@
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
++#ifdef CONFIG_ZX279128S_ETH
++	mt7915_zxic_sta_remove(dev, sta);
++#endif
+ 	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 
+@@ -997,11 +1012,18 @@
+ 		mtxq->aggr = true;
+ 		mtxq->send_bar = false;
+ 		ret = mt7915_mcu_add_tx_ba(dev, params, true);
++#ifdef CONFIG_ZX279128S_ETH
++		if (!ret)
++			mt7915_zxic_sta_ba(dev, sta, tid, true);
++#endif
+ 		break;
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+ 		mtxq->aggr = false;
+ 		clear_bit(tid, &msta->wcid.ampdu_state);
++#ifdef CONFIG_ZX279128S_ETH
++		mt7915_zxic_sta_ba(dev, sta, tid, false);
++#endif
+ 		ret = mt7915_mcu_add_tx_ba(dev, params, false);
+ 		break;
+ 	case IEEE80211_AMPDU_TX_START:
+@@ -1010,6 +1032,9 @@
+ 		break;
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+ 		mtxq->aggr = false;
++#ifdef CONFIG_ZX279128S_ETH
++		mt7915_zxic_sta_ba(dev, sta, tid, false);
++#endif
+ 		clear_bit(tid, &msta->wcid.ampdu_state);
+ 		ret = mt7915_mcu_add_tx_ba(dev, params, false);
+ 		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1358,6 +1358,10 @@
+ 	if (ret)
+ 		goto unreg_ext_phy;
+ 
++#ifdef CONFIG_ZX279128S_ETH
++	mt7915_zxic_wed_init(dev);
++#endif
++
+ 	return 0;
+ 
+ unreg_ext_phy:
+@@ -1379,6 +1383,9 @@
+ 
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
++#ifdef CONFIG_ZX279128S_ETH
++	mt7915_zxic_wed_exit(dev);
++#endif
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	cancel_work_sync(&dev->rc_work);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2409,3 +2409,263 @@
+ 	dev->twt.table_mask &= ~BIT(flow->table_id);
+ 	dev->twt.n_agrt--;
+ }
++
++#ifdef CONFIG_ZX279128S_ETH
++static unsigned int zxic_wed_min_len = 128;
++module_param(zxic_wed_min_len, uint, 0644);
++static u32 zxic_fb_len, zxic_fb_eth, zxic_fb_sta, zxic_fb_ba, zxic_fb_tok, zxic_fb_q;
++
++struct zx_idm_wed_ops {
++	bool (*tx_8023)(void *ctx, u8 idm_port, struct page *page,
++			dma_addr_t dma, const u8 *data, u32 len);
++	void (*tx_flush)(void *ctx);
++};
++
++extern void zx_idm_wed_register(const struct zx_idm_wed_ops *ops, void *ctx);
++extern void zx_idm_wed_unregister(void *ctx);
++
++static inline u8 mt7915_zxic_mac_hash(const u8 *mac)
++{
++	return mac[0] ^ mac[1] ^ mac[2] ^ mac[3] ^ mac[4] ^ mac[5];
++}
++
++void mt7915_zxic_sta_add(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			 struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	u8 h = mt7915_zxic_mac_hash(sta->addr);
++	struct mt7915_zxic_sta *e = &dev->zxic_sta_tab[h];
++
++	WRITE_ONCE(e->valid, 0);
++	smp_wmb();
++	ether_addr_copy(e->mac, sta->addr);
++	e->has_key = 0;
++	e->wmm = sta->wme ? 1 : 0;
++	e->band_idx = mvif->mt76.band_idx;
++	e->omac_idx = mvif->mt76.omac_idx;
++	e->wmm_idx = mvif->mt76.wmm_idx;
++	e->bss_idx = mvif->mt76.idx;
++	e->ba_tid_mask = 0;
++	e->last_slow_jiffies = jiffies;
++	e->wcid = &msta->wcid;
++	smp_wmb();
++	WRITE_ONCE(e->valid, 1);
++}
++
++void mt7915_zxic_sta_remove(struct mt7915_dev *dev, struct ieee80211_sta *sta)
++{
++	u8 h = mt7915_zxic_mac_hash(sta->addr);
++	struct mt7915_zxic_sta *e = &dev->zxic_sta_tab[h];
++
++	if (READ_ONCE(e->valid) && ether_addr_equal(e->mac, sta->addr)) {
++		WRITE_ONCE(e->valid, 0);
++		smp_wmb();
++		synchronize_rcu();
++	}
++}
++
++void mt7915_zxic_sta_key(struct mt7915_dev *dev, struct ieee80211_sta *sta,
++			 bool set)
++{
++	u8 h = mt7915_zxic_mac_hash(sta->addr);
++	struct mt7915_zxic_sta *e = &dev->zxic_sta_tab[h];
++
++	if (READ_ONCE(e->valid) && ether_addr_equal(e->mac, sta->addr))
++		WRITE_ONCE(e->has_key, set ? 1 : 0);
++}
++
++void mt7915_zxic_sta_ba(struct mt7915_dev *dev, struct ieee80211_sta *sta,
++			u16 tid, bool active)
++{
++	u8 h = mt7915_zxic_mac_hash(sta->addr);
++	struct mt7915_zxic_sta *e = &dev->zxic_sta_tab[h];
++
++	if (tid >= 8)
++		return;
++	if (READ_ONCE(e->valid) && ether_addr_equal(e->mac, sta->addr)) {
++		if (active)
++			e->ba_tid_mask |= BIT(tid);
++		else
++			e->ba_tid_mask &= ~BIT(tid);
++	}
++}
++
++static bool mt7915_zxic_tx_8023(void *ctx, u8 idm_port, struct page *page,
++				dma_addr_t dma, const u8 *data, u32 len)
++{
++	struct mt7915_dev *dev = ctx;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7915_zxic_sta *e;
++	struct mt76_wcid *wcid;
++	struct mt76_phy *mphy;
++	struct mt76_queue *q;
++	struct mt76_txwi_cache *t;
++	struct mt76_connac_fw_txp *txp;
++	__le32 *txwi;
++	u8 *txwi_ptr;
++	u16 ethertype;
++	u8 h, band_idx, q_idx, fc_type, fc_stype, has_key;
++	u32 val;
++	int id, ret;
++	bool wake;
++
++	if (unlikely(len < zxic_wed_min_len || len <= ETH_HLEN || len > 1536)) {
++		zxic_fb_len++;
++		return false;
++	}
++
++	ethertype = get_unaligned_be16(data + 12);
++	if (unlikely(ethertype != ETH_P_IP && ethertype != ETH_P_IPV6)) {
++		zxic_fb_eth++;
++		return false;
++	}
++
++	h = mt7915_zxic_mac_hash(data);
++	e = &dev->zxic_sta_tab[h];
++	if (unlikely(!READ_ONCE(e->valid))) {
++		zxic_fb_sta++;
++		return false;
++	}
++	smp_rmb();
++	if (unlikely(!ether_addr_equal(e->mac, data))) {
++		zxic_fb_sta++;
++		return false;
++	}
++	if (unlikely(!(READ_ONCE(e->ba_tid_mask) & BIT(0)))) {
++		zxic_fb_ba++;
++		return false;
++	}
++
++	wcid = e->wcid;
++	if (unlikely(!wcid || wcid->sta_disabled ||
++		     test_bit(MT_WCID_FLAG_4ADDR, &wcid->flags)))
++		return false;
++
++	band_idx = e->band_idx;
++	mphy = band_idx ? mdev->phys[MT_BAND1] : &mdev->phy;
++	if (unlikely(!mphy || test_bit(MT76_RESET, &mphy->state)))
++		return false;
++
++	q = mphy->q_tx[MT_TXQ_BE];
++	if (unlikely(!q))
++		return false;
++
++	t = mt76_get_txwi(mdev);
++	if (unlikely(!t))
++		return false;
++
++	t->phy_idx = band_idx;
++	t->qid = MT_TXQ_BE;
++	t->ptr = page;
++	t->zxic_page = 1;
++
++	id = mt76_token_consume(mdev, &t);
++	if (unlikely(id < 0)) {
++		zxic_fb_tok++;
++		t->ptr = NULL;
++		t->zxic_page = 0;
++		mt76_put_txwi(mdev, t);
++		return false;
++	}
++
++	txwi_ptr = mt76_get_txwi_ptr(mdev, t);
++	txwi = (__le32 *)txwi_ptr;
++	has_key = READ_ONCE(e->has_key);
++
++	q_idx = e->wmm_idx * MT76_CONNAC_MAX_WMM_SETS +
++		mt76_connac_lmac_mapping(IEEE80211_AC_BE);
++
++	val = FIELD_PREP(MT_TXD0_TX_BYTES, len + MT_TXD_SIZE) |
++	      FIELD_PREP(MT_TXD0_PKT_FMT, MT_TX_TYPE_CT) |
++	      FIELD_PREP(MT_TXD0_Q_IDX, q_idx);
++	txwi[0] = cpu_to_le32(val);
++
++	val = MT_TXD1_LONG_FORMAT |
++	      FIELD_PREP(MT_TXD1_WLAN_IDX, wcid->idx) |
++	      FIELD_PREP(MT_TXD1_OWN_MAC, e->omac_idx) |
++	      FIELD_PREP(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_3) |
++	      FIELD_PREP(MT_TXD1_TID, 0) |
++	      MT_TXD1_ETH_802_3;
++	if (band_idx)
++		val |= MT_TXD1_TGID;
++	txwi[1] = cpu_to_le32(val);
++
++	fc_type = IEEE80211_FTYPE_DATA >> 2;
++	fc_stype = e->wmm ? (IEEE80211_STYPE_QOS_DATA >> 4) : 0;
++	txwi[2] = cpu_to_le32(FIELD_PREP(MT_TXD2_FRAME_TYPE, fc_type) |
++			      FIELD_PREP(MT_TXD2_SUB_TYPE, fc_stype));
++
++	val = FIELD_PREP(MT_TXD3_REM_TX_COUNT, 15);
++	if (has_key)
++		val |= MT_TXD3_PROTECT_FRAME;
++	txwi[3] = cpu_to_le32(val);
++	txwi[4] = 0;
++	txwi[5] = 0;
++	txwi[6] = 0;
++	txwi[7] = cpu_to_le32(((wcid->amsdu && len >= 256) ? MT_TXD7_HW_AMSDU : 0) |
++			      FIELD_PREP(MT_TXD7_TYPE, fc_type) |
++			      FIELD_PREP(MT_TXD7_SUB_TYPE, fc_stype));
++
++	txp = (struct mt76_connac_fw_txp *)(txwi_ptr + MT_TXD_SIZE);
++	memset(txp, 0, sizeof(*txp));
++	txp->buf[0] = cpu_to_le32((u32)dma);
++	txp->len[0] = cpu_to_le16(len);
++	txp->nbuf = 1;
++	txp->flags = cpu_to_le16(MT_CT_INFO_APPLY_TXD | MT_CT_INFO_FROM_HOST |
++				 (has_key ? 0 : MT_CT_INFO_NONE_CIPHER_FRAME));
++	txp->bss_idx = e->bss_idx;
++	txp->token = cpu_to_le16(id);
++	txp->rept_wds_wcid = cpu_to_le16(0x3ff);
++
++	dma_sync_single_for_device(mdev->dma_dev, t->dma_addr,
++				   mdev->drv->txwi_size, DMA_TO_DEVICE);
++
++	ret = mt76_dma_tx_queue_zxic(mdev, q, t, dma, len);
++	if (unlikely(ret < 0)) {
++		zxic_fb_q++;
++		t->ptr = NULL;
++		t->zxic_page = 0;
++		mt76_token_release(mdev, id, &wake);
++		mt76_put_txwi(mdev, t);
++		return false;
++	}
++
++	dev->zxic_kick_mask |= BIT(band_idx);
++	return true;
++}
++
++static void mt7915_zxic_tx_flush(void *ctx)
++{
++	struct mt7915_dev *dev = ctx;
++	struct mt76_dev *mdev = &dev->mt76;
++	u8 mask = dev->zxic_kick_mask;
++
++	dev->zxic_kick_mask = 0;
++	if (mask & BIT(0)) {
++		struct mt76_queue *q = mdev->phy.q_tx[MT_TXQ_BE];
++		if (q)
++			mt76_dma_kick_queue_zxic(mdev, q);
++	}
++	if ((mask & BIT(1)) && mdev->phys[MT_BAND1]) {
++		struct mt76_queue *q = mdev->phys[MT_BAND1]->q_tx[MT_TXQ_BE];
++		if (q)
++			mt76_dma_kick_queue_zxic(mdev, q);
++	}
++}
++
++static const struct zx_idm_wed_ops mt7915_zxic_wed_ops = {
++	.tx_8023 = mt7915_zxic_tx_8023,
++	.tx_flush = mt7915_zxic_tx_flush,
++};
++
++void mt7915_zxic_wed_init(struct mt7915_dev *dev)
++{
++	zx_idm_wed_register(&mt7915_zxic_wed_ops, dev);
++}
++
++void mt7915_zxic_wed_exit(struct mt7915_dev *dev)
++{
++	zx_idm_wed_unregister(dev);
++}
++#endif

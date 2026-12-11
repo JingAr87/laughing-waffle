@@ -475,6 +475,9 @@ struct zx_eth_adapter {
 	u32			idm_tx_done;
 	u32			idm_tx_full;
 	u32			idm_cpu_fallback;
+	u32			idm_wed_tx_pkts;
+	u32			idm_wed_tx_fb;
+	atomic_t		idm_wed_tx_recycle;
 };
 
 struct zx_ppe_tuple {
@@ -525,5 +528,15 @@ bool zx_idm_wifi_rx(struct sk_buff *skb);
 void zx_idm_wifi_rx_flush(void);
 bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch);
 void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch);
+
+struct zx_idm_wed_ops {
+	bool (*tx_8023)(void *ctx, u8 idm_port, struct page *page,
+			dma_addr_t dma, const u8 *data, u32 len);
+	void (*tx_flush)(void *ctx);
+};
+
+void zx_idm_wed_register(const struct zx_idm_wed_ops *ops, void *ctx);
+void zx_idm_wed_unregister(void *ctx);
+void zx_idm_rx_page_recycle(struct page *page);
 
 #endif

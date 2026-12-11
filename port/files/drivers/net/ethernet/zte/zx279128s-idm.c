@@ -34,6 +34,69 @@
 
 static struct zx_eth_adapter __rcu *zx_idm_active_adapter;
 
+static bool idm_wed_enable = true;
+module_param(idm_wed_enable, bool, 0644);
+MODULE_PARM_DESC(idm_wed_enable, "Enable Mini-WED zero-skb DL fastpath (IDM -> Wi-Fi WFDMA)");
+
+struct zx_idm_wed_binding {
+	const struct zx_idm_wed_ops *ops;
+	void *ctx;
+};
+
+static struct zx_idm_wed_binding __rcu *zx_idm_wed;
+
+void zx_idm_wed_register(const struct zx_idm_wed_ops *ops, void *ctx)
+{
+	struct zx_idm_wed_binding *b, *old;
+
+	b = kmalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return;
+	b->ops = ops;
+	b->ctx = ctx;
+
+	old = rcu_replace_pointer(zx_idm_wed, b, true);
+	if (old) {
+		synchronize_rcu();
+		kfree(old);
+	}
+	pr_info("zx279128s-idm: Mini-WED DL fastpath registered\n");
+}
+EXPORT_SYMBOL_GPL(zx_idm_wed_register);
+
+void zx_idm_wed_unregister(void *ctx)
+{
+	struct zx_idm_wed_binding *old;
+
+	old = rcu_dereference_protected(zx_idm_wed, true);
+	if (!old || old->ctx != ctx)
+		return;
+	RCU_INIT_POINTER(zx_idm_wed, NULL);
+	synchronize_rcu();
+	kfree(old);
+	pr_info("zx279128s-idm: Mini-WED DL fastpath unregistered\n");
+}
+EXPORT_SYMBOL_GPL(zx_idm_wed_unregister);
+
+void zx_idm_rx_page_recycle(struct page *page)
+{
+	struct zx_eth_adapter *adapter;
+
+	if (unlikely(!page))
+		return;
+
+	rcu_read_lock();
+	adapter = rcu_dereference(zx_idm_active_adapter);
+	if (likely(adapter && adapter->idm_rx_pool)) {
+		atomic_inc(&adapter->idm_wed_tx_recycle);
+		page_pool_put_full_page(adapter->idm_rx_pool, page, false);
+	} else {
+		put_page(page);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(zx_idm_rx_page_recycle);
+
 static inline u8 zx_idm_mac_hash(const u8 *mac)
 {
 	return mac[0] ^ mac[1] ^ mac[2] ^ mac[3] ^ mac[4] ^ mac[5];
@@ -349,8 +412,11 @@ static u32 zx_idm_tx_reclaim_locked(struct zx_eth_adapter *adapter,
 		struct sk_buff *skb = adapter->idm_tx_skbs[idx];
 
 		if (likely(skb)) {
-			dma_unmap_single(adapter->dev, adapter->idm_tx_dmas[idx],
-					 adapter->idm_tx_lens[idx], DMA_TO_DEVICE);
+			if (adapter->idm_tx_dmas[idx])
+				dma_unmap_single(adapter->dev,
+						 adapter->idm_tx_dmas[idx],
+						 adapter->idm_tx_lens[idx],
+						 DMA_TO_DEVICE);
 			free_list[freed++] = skb;
 			adapter->idm_tx_skbs[idx] = NULL;
 		}
@@ -596,6 +662,7 @@ struct zx_idm_batch_cb {
 	dma_addr_t dma;
 	u8 idm_port;
 	u8 ssid;
+	u8 no_unmap;
 };
 
 /* Pre-mac80211 / pre-rx_lock fastpath for HW-decrypted 802.3 UL frames.
@@ -677,20 +744,33 @@ void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch)
 		return;
 	}
 
-	/* Map DMA outside idm_tx_lock so CPU1 zx_idm_poll() is never stalled */
+	/* Map DMA outside idm_tx_lock so CPU1 zx_idm_poll() is never stalled.
+	 * For page_pool-recycled Wi-Fi RX SKBs (mt76), the frame was DMA'd into
+	 * DRAM by WFDMA RX and never modified by the CPU, so we can reuse the
+	 * page_pool DMA address directly with zero PL310 cache clean/unmap.
+	 */
 	while ((skb = __skb_dequeue(batch)) != NULL) {
 		struct zx_idm_batch_cb *cb = (struct zx_idm_batch_cb *)skb->cb;
 		unsigned int len = skb->len;
 		dma_addr_t dma;
 
-		dma = dma_map_single(adapter->dev, skb->data,
-				     (skb->pp_recycle && len > 128) ? 128 : len,
-				     DMA_TO_DEVICE);
-		if (unlikely(dma_mapping_error(adapter->dev, dma))) {
-			dev_kfree_skb_any(skb);
-			continue;
+		if (likely(skb->pp_recycle)) {
+			struct page *p = virt_to_head_page(skb->head);
+			unsigned int off = skb->data -
+					   (unsigned char *)page_address(p);
+
+			cb->dma = page_pool_get_dma_addr(p) + off;
+			cb->no_unmap = 1;
+		} else {
+			dma = dma_map_single(adapter->dev, skb->data, len,
+					     DMA_TO_DEVICE);
+			if (unlikely(dma_mapping_error(adapter->dev, dma))) {
+				dev_kfree_skb_any(skb);
+				continue;
+			}
+			cb->dma = dma;
+			cb->no_unmap = 0;
 		}
-		cb->dma = dma;
 		__skb_queue_tail(&mapped, skb);
 	}
 
@@ -712,8 +792,9 @@ void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch)
 
 		if (unlikely(adapter->idm_tx_pending >= ZX_IDM_RING_LEN - 16)) {
 			adapter->idm_tx_full++;
-			dma_unmap_single(adapter->dev, cb->dma, len,
-					 DMA_TO_DEVICE);
+			if (!cb->no_unmap)
+				dma_unmap_single(adapter->dev, cb->dma, len,
+						 DMA_TO_DEVICE);
 			dev_kfree_skb_any(skb);
 			continue;
 		}
@@ -726,7 +807,7 @@ void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch)
 				      ((u32)(cb->idm_port & 0x1) << 31));
 
 		adapter->idm_tx_skbs[idx] = skb;
-		adapter->idm_tx_dmas[idx] = cb->dma;
+		adapter->idm_tx_dmas[idx] = cb->no_unmap ? 0 : cb->dma;
 		adapter->idm_tx_lens[idx] = len;
 		adapter->idm_tx_prod++;
 		adapter->idm_tx_pending++;
@@ -764,6 +845,11 @@ static int zx_idm_rx_refill_slot(struct zx_eth_adapter *adapter, u32 idx)
 		return -ENOMEM;
 
 	dma = page_pool_get_dma_addr(page) + offset + ZX_IDM_RX_HEADROOM;
+	/* Only the first 128B are ever synced for CPU; invalidate those 4 cache
+	 * lines before IDM RX DMAs the next frame instead of syncing 4096B on
+	 * every page_pool recycle.
+	 */
+	dma_sync_single_for_device(adapter->dev, dma, 128, DMA_FROM_DEVICE);
 	adapter->idm_rx_pages[idx] = page;
 	adapter->idm_rx_offsets[idx] = offset;
 
@@ -778,6 +864,8 @@ static int zx_idm_poll(struct napi_struct *napi, int budget)
 	struct zx_eth_adapter *adapter =
 		container_of(napi, struct zx_eth_adapter, idm_napi);
 	void __iomem *base = adapter->base;
+	struct zx_idm_wed_binding *wed = NULL;
+	bool wed_dirty = false;
 	u32 avail, consumed = 0, refilled = 0;
 	int work_done = 0;
 
@@ -793,6 +881,10 @@ static int zx_idm_poll(struct napi_struct *napi, int budget)
 		for (fi = 0; fi < freed; fi++)
 			napi_consume_skb(free_list[fi], budget);
 	}
+
+	rcu_read_lock();
+	if (READ_ONCE(idm_wed_enable))
+		wed = rcu_dereference(zx_idm_wed);
 
 	avail = readl_relaxed(base + ZX_IDM_RX_AVAIL_CNT) & 0xffff;
 	while (avail && work_done < budget) {
@@ -842,6 +934,17 @@ static int zx_idm_poll(struct napi_struct *napi, int budget)
 			goto refill;
 		}
 
+		/* Mini-WED zero-skb DL fastpath directly to Wi-Fi WFDMA TX */
+		if (likely(wed)) {
+			if (likely(wed->ops->tx_8023(wed->ctx, idm_port, page,
+						     dma, data, len))) {
+				adapter->idm_wed_tx_pkts++;
+				wed_dirty = true;
+				goto refill;
+			}
+			adapter->idm_wed_tx_fb++;
+		}
+
 		tx_dev = zx_idm_lookup_wifi_tx_dev(adapter, idm_port, ssid,
 						   ssid_vld, data);
 		if (unlikely(!tx_dev)) {
@@ -873,6 +976,10 @@ refill:
 		if (!zx_idm_rx_refill_slot(adapter, idx))
 			refilled++;
 	}
+
+	if (wed_dirty)
+		wed->ops->tx_flush(wed->ctx);
+	rcu_read_unlock();
 
 	if (consumed || refilled) {
 		dma_wmb();
@@ -978,8 +1085,11 @@ void zx_idm_quiesce(struct zx_eth_adapter *adapter)
 	spin_lock_bh(&adapter->idm_tx_lock);
 	for (i = 0; i < ZX_IDM_RING_LEN; i++) {
 		if (adapter->idm_tx_skbs[i]) {
-			dma_unmap_single(adapter->dev, adapter->idm_tx_dmas[i],
-					 adapter->idm_tx_lens[i], DMA_TO_DEVICE);
+			if (adapter->idm_tx_dmas[i])
+				dma_unmap_single(adapter->dev,
+						 adapter->idm_tx_dmas[i],
+						 adapter->idm_tx_lens[i],
+						 DMA_TO_DEVICE);
 			dev_kfree_skb_any(adapter->idm_tx_skbs[i]);
 			adapter->idm_tx_skbs[i] = NULL;
 		}
@@ -1013,9 +1123,9 @@ void zx_idm_init(struct zx_eth_adapter *adapter)
 {
 	struct device *dev = adapter->dev;
 	struct page_pool_params pp_params = {
-		.flags		= PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+		.flags		= PP_FLAG_DMA_MAP,
 		.order		= 0,
-		.pool_size	= ZX_IDM_RING_LEN / 2 + 256,
+		.pool_size	= ZX_IDM_RING_LEN / 2 + 512,
 		.nid		= NUMA_NO_NODE,
 		.dev		= dev,
 		.dma_dir	= DMA_FROM_DEVICE,
@@ -1134,6 +1244,10 @@ void zx_idm_debugfs_show(struct zx_eth_adapter *adapter, struct seq_file *s)
 		   adapter->idm_tx_full,
 		   readl(adapter->base + ZX_IDM_TX_DONE_CNT) & 0xffff,
 		   adapter->idm_cpu_fallback);
+	seq_printf(s, "idm_wed_en=%u idm_wed_tx=%u idm_wed_fb=%u idm_wed_rec=%d\n",
+		   idm_wed_enable ? 1 : 0, adapter->idm_wed_tx_pkts,
+		   adapter->idm_wed_tx_fb,
+		   atomic_read(&adapter->idm_wed_tx_recycle));
 	seq_puts(s, "idm_wifi_devs=");
 	for (i = 0; i < ZX_IDM_MAX_WIFI_DEVS; i++) {
 		struct net_device *d = READ_ONCE(adapter->idm_wifi_devs[i]);
