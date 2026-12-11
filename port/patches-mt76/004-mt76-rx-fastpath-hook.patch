@@ -14,7 +14,7 @@ Allow the built-in zx279128s-eth IDM offload engine to:
 
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -5,6 +5,26 @@
+@@ -5,6 +5,30 @@
  #include <linux/sched.h>
  #include <linux/of.h>
  #include "mt76.h"
@@ -25,6 +25,8 @@ Allow the built-in zx279128s-eth IDM offload engine to:
 +extern bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch);
 +extern void zx_idm_wifi_rx_submit_batch(struct sk_buff_head *batch);
 +
++unsigned long mt76_zxic_rx_tail_dirty[BITS_TO_LONGS(4096)];
++
 +static inline void mt76_zxic_sync_rx_tail(struct mt76_dev *dev,
 +					  struct sk_buff *skb)
 +{
@@ -32,6 +34,8 @@ Allow the built-in zx279128s-eth IDM offload engine to:
 +		struct page *page = virt_to_head_page(skb->head);
 +		unsigned int off = skb->data - (unsigned char *)page_address(page);
 +
++		set_bit(((page_to_pfn(page) << 1) | (off >= 2048)) & 4095,
++			mt76_zxic_rx_tail_dirty);
 +		dma_sync_single_for_cpu(dev->dma_dev,
 +					page_pool_get_dma_addr(page) + off + 128,
 +					skb->len - 128, DMA_FROM_DEVICE);

@@ -14,10 +14,26 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
    RX queues (MT_RXQ_MAIN / MT_RXQ_BAND1) cap the initial sync to 256 B
    (RXD + L2/L3/L4 headers); non-offloaded frames sync their payload tail
    lazily in mt76_rx_complete() before entering mac80211.
+3. RX page_pool refill (UL Phase 1): Drop PP_FLAG_DMA_SYNC_DEV (4096 B
+   per recycled page) and bump pool_size to 1536 on MT_RXQ_MAIN / MT_RXQ_BAND1.
+   Sync only 256 B in mt76_dma_rx_fill_buf(), falling back to full-frag sync
+   on initial/slow fill (!allow_direct) or if mt76_zxic_rx_tail_dirty marks
+   the fragment as having been touched past 256 B by the Linux stack.
 
 --- a/dma.c
 +++ b/dma.c
-@@ -555,8 +555,17 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
+@@ -8,6 +8,10 @@
+ #include "dma.h"
+ #include "mt76_connac.h"
+ 
++#ifdef CONFIG_ZX279128S_ETH
++extern unsigned long mt76_zxic_rx_tail_dirty[];
++#endif
++
+ static struct mt76_txwi_cache *
+ mt76_alloc_txwi(struct mt76_dev *dev)
+ {
+@@ -555,8 +559,24 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
  			*drop |= !!(buf1 & MT_DMA_CTL_WO_DROP);
  #endif
  	} else {
@@ -29,6 +45,13 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
 +		if ((!more || !*more) && sync_len > 256 &&
 +		    (q == &dev->q_rx[MT_RXQ_MAIN] || q == &dev->q_rx[MT_RXQ_BAND1]))
 +			sync_len = 256;
++		else if (sync_len > 256 &&
++			 (q == &dev->q_rx[MT_RXQ_MAIN] || q == &dev->q_rx[MT_RXQ_BAND1])) {
++			struct page *p = virt_to_head_page(buf);
++			unsigned int off = (unsigned long)buf & (PAGE_SIZE - 1);
++			set_bit(((page_to_pfn(p) << 1) | (off >= 2048)) & 4095,
++				mt76_zxic_rx_tail_dirty);
++		}
 +#endif
  		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
 -				SKB_WITH_OVERHEAD(q->buf_size),
@@ -36,7 +59,7 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
  				page_pool_get_dma_dir(q->page_pool));
  	}
  
-@@ -702,7 +711,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -702,7 +721,13 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  		mt76_insert_hdr_pad(skb);
  
  	len = skb_headlen(skb);
@@ -51,3 +74,48 @@ On ZX279128S/ZX279128R (non-coherent Cortex-A9 + PL310 L2 cache):
  	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
  		goto free;
  
+@@ -812,6 +837,17 @@ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 
+ 		qbuf.addr = page_pool_get_dma_addr(virt_to_head_page(buf)) +
+ 			    offset + q->buf_offset;
++#ifdef CONFIG_ZX279128S_ETH
++		if (q == &dev->q_rx[MT_RXQ_MAIN] || q == &dev->q_rx[MT_RXQ_BAND1]) {
++			struct page *p = virt_to_head_page(buf);
++			unsigned int bit = ((page_to_pfn(p) << 1) | (offset >= 2048)) & 4095;
++			unsigned int sync_len = (!allow_direct ||
++				test_and_clear_bit(bit, mt76_zxic_rx_tail_dirty)) ?
++				(len - q->buf_offset) : 256;
++			dma_sync_single_for_device(dev->dma_dev, qbuf.addr,
++						   sync_len, DMA_FROM_DEVICE);
++		}
++#endif
+ done:
+ 		qbuf.len = len - q->buf_offset;
+ 		qbuf.skip_unmap = false;
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -653,9 +653,13 @@ int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q)
+ 	switch (idx) {
+ 	case MT_RXQ_MAIN:
+ 	case MT_RXQ_BAND1:
++#ifdef CONFIG_ZX279128S_ETH
++		pp_params.pool_size = 1536;
++		break;
++#endif
+ 	case MT_RXQ_BAND2:
+ 	case MT_RXQ_NPU0:
+ 	case MT_RXQ_NPU1:
+ 		pp_params.pool_size = 256;
+ 		break;
+ 	default:
+@@ -667,7 +671,11 @@ int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q)
+ 	if (mt76_is_mmio(dev)) {
+ 		/* rely on page_pool for DMA mapping */
+ 		pp_params.flags |= PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV;
++#ifdef CONFIG_ZX279128S_ETH
++		if (idx == MT_RXQ_MAIN || idx == MT_RXQ_BAND1)
++			pp_params.flags &= ~PP_FLAG_DMA_SYNC_DEV;
++#endif
+ 		pp_params.dma_dir = DMA_FROM_DEVICE;
+ 		pp_params.max_len = PAGE_SIZE;
+ 		pp_params.offset = 0;

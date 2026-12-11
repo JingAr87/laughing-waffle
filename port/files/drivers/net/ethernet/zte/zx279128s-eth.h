@@ -478,6 +478,8 @@ struct zx_eth_adapter {
 	u32			idm_wed_tx_pkts;
 	u32			idm_wed_tx_fb;
 	atomic_t		idm_wed_tx_recycle;
+	u32			idm_wed_rx_pkts;
+	atomic_t		idm_wed_rx_recycle;
 };
 
 struct zx_ppe_tuple {
@@ -535,8 +537,27 @@ struct zx_idm_wed_ops {
 	void (*tx_flush)(void *ctx);
 };
 
+struct zx_idm_ul_item {
+	struct page *page;
+	dma_addr_t dma;
+	u16 len;
+	u8 idm_port;
+	u8 ssid;
+};
+
+#define ZX_IDM_UL_BATCH_MAX	32
+
+struct zx_idm_ul_batch {
+	struct zx_idm_ul_item items[ZX_IDM_UL_BATCH_MAX];
+	u32 count;
+};
+
 void zx_idm_wed_register(const struct zx_idm_wed_ops *ops, void *ctx);
 void zx_idm_wed_unregister(void *ctx);
 void zx_idm_rx_page_recycle(struct page *page);
+bool zx_idm_wifi_rx_page(struct page *page, dma_addr_t dma,
+			 const u8 *data, u32 len,
+			 struct zx_idm_ul_batch *batch);
+void zx_idm_wifi_rx_page_flush(struct zx_idm_ul_batch *batch);
 
 #endif
