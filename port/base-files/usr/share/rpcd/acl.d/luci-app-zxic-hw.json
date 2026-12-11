@@ -8,7 +8,7 @@
 		},
 		"write": {
 			"ubus": {
-				"zxic_hw": [ "switch_band", "switch_fwslot" ]
+				"zxic_hw": [ "switch_band", "switch_fwslot", "set_cpu_oc" ]
 			}
 		}
 	}

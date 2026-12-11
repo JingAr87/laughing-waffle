@@ -9,4 +9,12 @@ start_service() {
 	procd_set_param command /usr/sbin/zxic-hwmon-logger
 	procd_set_param respawn
 	procd_close_instance
+
+	# Optional delayed CPU overclock on boot (disabled by default for safety)
+	local oc_boot oc_mhz
+	oc_boot=$(uci -q get system.zxic_oc.apply_on_boot || echo 0)
+	oc_mhz=$(uci -q get system.zxic_oc.mhz || echo 1000)
+	if [ "$oc_boot" = "1" ] && [ -w /sys/kernel/zx_cpu_mhz ] && [ "$oc_mhz" -ge 500 ] 2>/dev/null && [ "$oc_mhz" -le 1550 ] 2>/dev/null; then
+		( sleep 15; echo "$oc_mhz" > /sys/kernel/zx_cpu_mhz 2>/dev/null ) &
+	fi
 }

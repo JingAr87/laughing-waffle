@@ -36,7 +36,11 @@ static struct zx_eth_adapter __rcu *zx_idm_active_adapter;
 
 static bool idm_wed_enable = true;
 module_param(idm_wed_enable, bool, 0644);
-MODULE_PARM_DESC(idm_wed_enable, "Enable Mini-WED zero-skb DL fastpath (IDM -> Wi-Fi WFDMA)");
+MODULE_PARM_DESC(idm_wed_enable, "Enable Mini-WED zero-skb DL/UL fastpath (IDM <-> Wi-Fi WFDMA)");
+
+static bool idm_l2_ul_enable = true;
+module_param(idm_l2_ul_enable, bool, 0644);
+MODULE_PARM_DESC(idm_l2_ul_enable, "Enable L2 Wi-Fi -> LAN IDM TX offload (sbrg)");
 
 struct zx_idm_wed_binding {
 	const struct zx_idm_wed_ops *ops;
@@ -631,13 +635,19 @@ bool zx_idm_wifi_rx(struct sk_buff *skb)
 		return false;
 	}
 
-	/* L3 PPE-offloaded IPv4 SNAT unicast (WAN <-> Wi-Fi).
-	 * L2 LAN <-> Wi-Fi UL stays on the stall-free Linux bridge/GMAC path
-	 * because sustained L2 IDM TX bursts into sbrg can stall after ~8 s.
-	 */
-	if (!(READ_ONCE(adapter->idm_br_mac_valid) &&
-	      ether_addr_equal(eth->h_dest, adapter->idm_br_mac) &&
-	      zx_idm_check_l3_ul(adapter, skb))) {
+	/* L3 PPE-offloaded IPv4 SNAT unicast (WAN <-> Wi-Fi) or L2 LAN <-> Wi-Fi */
+	if (READ_ONCE(adapter->idm_br_mac_valid) &&
+	    ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
+		if (!zx_idm_check_l3_ul(adapter, skb)) {
+			rcu_read_unlock();
+			return false;
+		}
+	} else if (READ_ONCE(idm_l2_ul_enable) &&
+		   skb->protocol == htons(ETH_P_IP) &&
+		   (READ_ONCE(adapter->sw_members) & BIT(ZX_IDM_BRPORT(idm_port))) &&
+		   zx_idm_is_lan_mac(adapter, eth->h_dest)) {
+		is_l2 = true;
+	} else {
 		rcu_read_unlock();
 		return false;
 	}
@@ -709,11 +719,6 @@ bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch)
 		return false;
 	}
 
-	if (!ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
-		rcu_read_unlock();
-		return false;
-	}
-
 	h = zx_idm_mac_hash(eth->h_source);
 	if (unlikely(!READ_ONCE(adapter->idm_sta_tab[h].valid))) {
 		rcu_read_unlock();
@@ -728,8 +733,15 @@ bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch)
 	idm_port = READ_ONCE(adapter->idm_sta_tab[h].idm_port);
 	ssid = READ_ONCE(adapter->idm_sta_tab[h].ssid);
 
-	if (!zx_idm_check_l3_ul_raw(adapter, skb->data + ETH_HLEN,
-				    skb->len - ETH_HLEN)) {
+	if (ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
+		if (!zx_idm_check_l3_ul_raw(adapter, skb->data + ETH_HLEN,
+					    skb->len - ETH_HLEN)) {
+			rcu_read_unlock();
+			return false;
+		}
+	} else if (!(READ_ONCE(idm_l2_ul_enable) &&
+		     (READ_ONCE(adapter->sw_members) & BIT(ZX_IDM_BRPORT(idm_port))) &&
+		     zx_idm_is_lan_mac(adapter, eth->h_dest))) {
 		rcu_read_unlock();
 		return false;
 	}
@@ -899,7 +911,10 @@ void zx_idm_wifi_rx_page_flush(struct zx_idm_ul_batch *batch)
 		adapter->idm_tx_prod++;
 		adapter->idm_tx_pending++;
 		adapter->idm_tx_unflushed++;
-		adapter->idm_tx_l3++;
+		if (it->ssid & 0x80)
+			adapter->idm_tx_l2++;
+		else
+			adapter->idm_tx_l3++;
 		adapter->idm_wed_rx_pkts++;
 	}
 
@@ -940,11 +955,6 @@ bool zx_idm_wifi_rx_page(struct page *page, dma_addr_t dma,
 		return false;
 	}
 
-	if (!ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
-		rcu_read_unlock();
-		return false;
-	}
-
 	h = zx_idm_mac_hash(eth->h_source);
 	if (unlikely(!READ_ONCE(adapter->idm_sta_tab[h].valid))) {
 		rcu_read_unlock();
@@ -959,8 +969,17 @@ bool zx_idm_wifi_rx_page(struct page *page, dma_addr_t dma,
 	idm_port = READ_ONCE(adapter->idm_sta_tab[h].idm_port);
 	ssid = READ_ONCE(adapter->idm_sta_tab[h].ssid);
 
-	if (!zx_idm_check_l3_ul_raw(adapter, data + ETH_HLEN,
-				    len - ETH_HLEN)) {
+	if (ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
+		if (!zx_idm_check_l3_ul_raw(adapter, data + ETH_HLEN,
+					    len - ETH_HLEN)) {
+			rcu_read_unlock();
+			return false;
+		}
+	} else if (READ_ONCE(idm_l2_ul_enable) &&
+		   (READ_ONCE(adapter->sw_members) & BIT(ZX_IDM_BRPORT(idm_port))) &&
+		   zx_idm_is_lan_mac(adapter, eth->h_dest)) {
+		ssid |= 0x80; /* tag L2 for counter; HW desc masks ssid & 0x7 */
+	} else {
 		rcu_read_unlock();
 		return false;
 	}
@@ -1081,6 +1100,11 @@ static int zx_idm_poll(struct napi_struct *napi, int budget)
 			adapter->idm_rx_bcmc_drop++;
 			goto refill;
 		}
+
+		/* Learn wired LAN source MACs arriving via sbrg (src != br_mac) */
+		if (unlikely(READ_ONCE(adapter->idm_br_mac_valid) &&
+			     !ether_addr_equal(data + ETH_ALEN, adapter->idm_br_mac)))
+			zx_idm_learn_lan_mac(adapter, data + ETH_ALEN);
 
 		/* Mini-WED zero-skb DL fastpath directly to Wi-Fi WFDMA TX */
 		if (likely(wed)) {

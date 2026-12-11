@@ -30,6 +30,13 @@ var callSwitchFwslot = rpc.declare({
 	expect: {}
 });
 
+var callSetCpuOc = rpc.declare({
+	object: 'zxic_hw',
+	method: 'set_cpu_oc',
+	params: [ 'mhz', 'apply_on_boot' ],
+	expect: {}
+});
+
 function fmtTemp(mc) {
 	if (!mc || mc <= 0) return 'N/A';
 	return (mc / 1000).toFixed(1) + ' °C';
@@ -219,7 +226,7 @@ return view.extend({
 		var pct1 = this.prevCpu ? calcCpuPct(this.prevCpu.cpu1, curCpu.cpu1) : 0;
 		this.prevCpu = curCpu;
 
-		var rxNow = Number((st.idm && st.idm.idm_rx_pkts) || 0);
+		var rxNow = Number((st.idm && st.idm.idm_rx_pkts) || 0) + Number((st.idm && st.idm.wed_tx) || 0);
 		var txNow = Number((st.idm && st.idm.idm_tx_l3) || 0);
 		var rxPps = (this.prevIdm && dtSec > 0) ? Math.max(0, Math.round((rxNow - this.prevIdm.rx) / dtSec)) : 0;
 		var txPps = (this.prevIdm && dtSec > 0) ? Math.max(0, Math.round((txNow - this.prevIdm.tx) / dtSec)) : 0;
@@ -229,7 +236,8 @@ return view.extend({
 		// Header meta
 		var hdr = document.getElementById('zxic-meta');
 		if (hdr) {
-			hdr.textContent = (st.board || 'ZXIC') + '  |  Uptime: ' + fmtUptime(st.uptime) + '  |  Load: ' + (st.loadavg || '');
+			var mhzStr = (st.cpu_oc && st.cpu_oc.current_mhz) ? ('  |  CPU: ' + st.cpu_oc.current_mhz + ' MHz') : '';
+			hdr.textContent = (st.board || 'ZXIC') + mhzStr + '  |  Uptime: ' + fmtUptime(st.uptime) + '  |  Load: ' + (st.loadavg || '');
 		}
 
 		// Thermal cards
@@ -320,12 +328,63 @@ return view.extend({
 					E('td', { 'class': 'td' }, fmtNum(d.idm_tx_l3) + ' pkts (' + fmtNum(txPps) + ' pps)')
 				]),
 				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'Mini-WED DL / UL'),
+					E('td', { 'class': 'td' }, (d.wed_en ? 'Active' : 'Off') + ' (DL ' + fmtNum(d.wed_tx) + ' / UL ' + fmtNum(d.wed_rx) + ')'),
+					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'IDM L2 / L3 UL Total'),
+					E('td', { 'class': 'td' }, fmtNum(d.idm_tx_l2) + ' L2 / ' + fmtNum(d.idm_tx_l3) + ' L3 (' + fmtNum(txPps) + ' pps)')
+				]),
+				E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'IDM Drops / TX Full'),
 					E('td', { 'class': 'td' }, fmtNum(d.idm_rx_drop) + ' drops / ' + fmtNum(d.idm_tx_full) + ' full'),
 					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'CPU GMAC TX / Resets'),
 					E('td', { 'class': 'td' }, fmtNum(d.tx_submitted) + ' pkts / ' + d.hw_resets + ' resets')
 				])
 			]));
+		}
+
+		// CPU Overclocking
+		var ocBox = document.getElementById('zxic-oc');
+		if (ocBox && st.cpu_oc) {
+			var oc = st.cpu_oc;
+			ocBox.innerHTML = '';
+			if (!oc.supported) {
+				ocBox.appendChild(E('p', { 'style': 'color:#666;' }, 'CPU frequency scaling (/sys/kernel/zx_cpu_mhz) is not enabled in this kernel.'));
+			} else {
+				var curMhz = Number(oc.current_mhz || 1000);
+				var badgeColor = curMhz > 1400 ? '#d93025' : (curMhz > 1000 ? '#e37400' : '#188038');
+				ocBox.appendChild(E('div', { 'style': 'margin-bottom:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
+					E('span', { 'style': 'font-weight:600;' }, 'Current CPU Clock (PLL_A9):'),
+					E('span', {
+						'style': 'display:inline-block;padding:2px 10px;border-radius:4px;font-weight:700;color:#fff;background:' + badgeColor + ';'
+					}, curMhz + ' MHz' + (curMhz === 1000 ? ' (Stock)' : ' (+' + Math.round((curMhz - 1000) / 10) + '%)')),
+					E('span', { 'style': 'color:#555;font-size:12px;' },
+						'Apply on boot (15s delay): ' + (oc.apply_on_boot ? ('Enabled (' + oc.saved_mhz + ' MHz)') : 'Disabled (boots at 1000 MHz)'))
+				]));
+				var presets = [1000, 1200, 1300, 1400, 1500];
+				var btns = presets.map(function(mhz) {
+					return E('button', {
+						'class': 'btn cbi-button ' + (mhz === curMhz ? 'cbi-button-apply' : 'cbi-button-neutral'),
+						'disabled': mhz === curMhz ? 'disabled' : null,
+						'click': function() {
+							if (mhz > 1400 && !confirm('Set CPU clock to ' + mhz + ' MHz? Stability varies by silicon; watchdog will reboot to 1000 MHz if unstable.')) return;
+							callSetCpuOc(mhz, oc.apply_on_boot ? 1 : 0).then(function(res) {
+								ui.addNotification(null, E('p', res.message || res.error || 'Done'), res.ok ? 'info' : 'danger');
+							});
+						}
+					}, mhz + ' MHz' + (mhz === 1000 ? ' (Stock)' : ''));
+				});
+				btns.push(E('button', {
+					'class': 'btn cbi-button ' + (oc.apply_on_boot ? 'cbi-button-negative' : 'cbi-button-action'),
+					'click': function() {
+						var next = oc.apply_on_boot ? 0 : 1;
+						if (next && !confirm('Apply ' + curMhz + ' MHz automatically 15s after boot? Only enable after stress-testing stability!')) return;
+						callSetCpuOc(curMhz, next).then(function(res) {
+							ui.addNotification(null, E('p', next ? ('Saved ' + curMhz + ' MHz for boot (15s delay).') : 'Disabled boot overclock (will boot at 1000 MHz).'), res.ok ? 'info' : 'danger');
+						});
+					}
+				}, oc.apply_on_boot ? 'Disable Apply on Boot' : 'Save Current for Boot'));
+				ocBox.appendChild(E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, btns));
+			}
 		}
 
 		// 5G / 6G Band Switcher
@@ -429,7 +488,12 @@ return view.extend({
 			]),
 
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, 'IDM + PPE Hardware Offload Counters'),
+				E('h3', {}, 'CPU Overclocking (ZX279128S/R PLL_A9)'),
+				E('div', { 'id': 'zxic-oc' })
+			]),
+
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, 'IDM + PPE + Mini-WED Hardware Offload Counters'),
 				E('div', { 'id': 'zxic-idm' })
 			]),
 

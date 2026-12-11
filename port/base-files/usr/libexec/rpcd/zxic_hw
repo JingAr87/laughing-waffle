@@ -52,9 +52,10 @@ do_status() {
 		END { printf "wifi0=%d wifi1=%d\n", w0+0, w1+0 }
 	' /proc/interrupts)"
 
-	# IDM + PPE counters from dma_state
+	# IDM + PPE + Mini-WED counters from dma_state
 	local ds ppe_active=0 ppe_flows=0 idm_rx=0 idm_rx_drop=0 idm_tx_l2=0 idm_tx_l3=0
 	local idm_tx_done=0 idm_tx_pend=0 idm_tx_full=0 tx_sub=0 hw_resets=0 idm_devs=""
+	local wed_en=0 wed_tx=0 wed_rx=0
 	ds=$(find_dma_state)
 	if [ -n "$ds" ]; then
 		eval "$(head -n 14 "$ds" | awk '
@@ -71,11 +72,23 @@ do_status() {
 					else if ($i ~ /^idm_tx_full=/) { sub(/^idm_tx_full=/, "", $i); printf "idm_tx_full=%s\n", $i }
 					else if ($i ~ /^tx_submitted=/) { sub(/^tx_submitted=/, "", $i); printf "tx_sub=%s\n", $i }
 					else if ($i ~ /^hw_resets=/) { sub(/^hw_resets=/, "", $i); printf "hw_resets=%d\n", $i+0 }
+					else if ($i ~ /^idm_wed_en=/) { sub(/^idm_wed_en=/, "", $i); printf "wed_en=%d\n", $i+0 }
+					else if ($i ~ /^idm_wed_tx=/) { sub(/^idm_wed_tx=/, "", $i); printf "wed_tx=%s\n", $i }
+					else if ($i ~ /^idm_wed_rx=/) { sub(/^idm_wed_rx=/, "", $i); printf "wed_rx=%s\n", $i }
 				}
 			}
 		')"
 		idm_devs=$(grep '^idm_wifi_devs=' "$ds" | sed 's/^idm_wifi_devs=//' | sed 's/[[:space:]]*$//')
 	fi
+
+	# CPU frequency / overclock state
+	local oc_sup=0 oc_cur=1000 oc_boot=0 oc_saved=1000
+	if [ -r /sys/kernel/zx_cpu_mhz ]; then
+		oc_sup=1
+		read -r oc_cur < /sys/kernel/zx_cpu_mhz
+	fi
+	oc_boot=$(uci -q get system.zxic_oc.apply_on_boot || echo 0)
+	oc_saved=$(uci -q get system.zxic_oc.mhz || echo 1000)
 
 	# Firmware slot status
 	local fw_raw="" fw_active="unknown"
@@ -136,7 +149,17 @@ do_status() {
 	json_add_string "idm_tx_full" "$idm_tx_full"
 	json_add_string "tx_submitted" "$tx_sub"
 	json_add_int "hw_resets" "$hw_resets"
+	json_add_int "wed_en" "$wed_en"
+	json_add_string "wed_tx" "$wed_tx"
+	json_add_string "wed_rx" "$wed_rx"
 	json_add_string "wifi_devs" "$idm_devs"
+	json_close_object
+
+	json_add_object "cpu_oc"
+	json_add_boolean "supported" "$oc_sup"
+	json_add_int "current_mhz" "${oc_cur:-1000}"
+	json_add_int "saved_mhz" "${oc_saved:-1000}"
+	json_add_boolean "apply_on_boot" "${oc_boot:-0}"
 	json_close_object
 
 	json_add_object "fwslot"
@@ -326,9 +349,56 @@ do_switch_fwslot() {
 	json_dump
 }
 
+do_set_cpu_oc() {
+	read -r input
+	json_load "$input"
+	json_get_var mhz mhz
+	json_get_var apply_on_boot apply_on_boot
+
+	if [ ! -w /sys/kernel/zx_cpu_mhz ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "CPU overclocking sysfs (/sys/kernel/zx_cpu_mhz) not available"
+		json_dump
+		return
+	fi
+
+	if ! [ "$mhz" -ge 500 ] 2>/dev/null || ! [ "$mhz" -le 1550 ] 2>/dev/null; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Invalid frequency (expected 500-1550 MHz)"
+		json_dump
+		return
+	fi
+
+	if ! echo "$mhz" > /sys/kernel/zx_cpu_mhz 2>/dev/null; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "Failed to set CPU frequency to ${mhz} MHz"
+		json_dump
+		return
+	fi
+
+	local cur
+	read -r cur < /sys/kernel/zx_cpu_mhz
+
+	if [ -n "$apply_on_boot" ]; then
+		uci set system.zxic_oc='zxic_oc'
+		uci set system.zxic_oc.mhz="$cur"
+		uci set system.zxic_oc.apply_on_boot="$apply_on_boot"
+		uci commit system
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_int "current_mhz" "${cur:-1000}"
+	json_add_string "message" "CPU frequency set to ${cur} MHz"
+	json_dump
+}
+
 case "$1" in
 	list)
-		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" } }'
+		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" }, "set_cpu_oc": { "mhz": 1000, "apply_on_boot": 0 } }'
 		;;
 	call)
 		case "$2" in
@@ -336,6 +406,7 @@ case "$1" in
 			history) do_history ;;
 			switch_band) do_switch_band ;;
 			switch_fwslot) do_switch_fwslot ;;
+			set_cpu_oc) do_set_cpu_oc ;;
 		esac
 		;;
 esac
