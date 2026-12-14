@@ -19,6 +19,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <net/flow_offload.h>
@@ -150,17 +151,32 @@ static u32 zx_ppe_crc(u32 poly, const u8 *key, int len)
 	return crc;
 }
 
-static void zx_ppe_halfwords(const struct zx_ppe_tuple *t, u16 hw[7])
+static int zx_ppe_halfwords(const struct zx_ppe_tuple *t, u16 hw[19])
 {
-	u32 s = be32_to_cpu(t->saddr), d = be32_to_cpu(t->daddr);
+	if (t->is_v6) {
+		int i;
 
-	hw[0] = t->proto;
-	hw[1] = s >> 16;
-	hw[2] = s & 0xffff;
-	hw[3] = d >> 16;
-	hw[4] = d & 0xffff;
-	hw[5] = be16_to_cpu(t->sport);
-	hw[6] = be16_to_cpu(t->dport);
+		/* IPv6 offset=6 mask=0xff00: Next Header is the high byte */
+		hw[0] = (u16)t->proto << 8;
+		for (i = 0; i < 8; i++)
+			hw[1 + i] = be16_to_cpu(t->v6.saddr.s6_addr16[i]);
+		for (i = 0; i < 8; i++)
+			hw[9 + i] = be16_to_cpu(t->v6.daddr.s6_addr16[i]);
+		hw[17] = be16_to_cpu(t->sport);
+		hw[18] = be16_to_cpu(t->dport);
+		return 19;
+	} else {
+		u32 s = be32_to_cpu(t->v4.saddr), d = be32_to_cpu(t->v4.daddr);
+
+		hw[0] = t->proto;
+		hw[1] = s >> 16;
+		hw[2] = s & 0xffff;
+		hw[3] = d >> 16;
+		hw[4] = d & 0xffff;
+		hw[5] = be16_to_cpu(t->sport);
+		hw[6] = be16_to_cpu(t->dport);
+		return 7;
+	}
 }
 
 /* Hash slot of a tuple in bank 0 (0-255) and bank 1 (256-383).  The key is
@@ -170,12 +186,12 @@ static void zx_ppe_halfwords(const struct zx_ppe_tuple *t, u16 hw[7])
 static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
 {
 	u8 key[45] = {};
-	u16 hw[7];
-	int i;
+	u16 hw[19];
+	int i, n;
 
-	zx_ppe_halfwords(t, hw);
-	zx_ppe_put_bits(key, 23, 8, ZX_PPE_V4_RULE);
-	for (i = 0; i < 7; i++)
+	n = zx_ppe_halfwords(t, hw);
+	zx_ppe_put_bits(key, 23, 8, t->is_v6 ? ZX_PPE_V6_RULE : ZX_PPE_V4_RULE);
+	for (i = 0; i < n; i++)
 		zx_ppe_put_bits(key, 33 + 16 * i, 16, hw[i]);
 	slot[0] = zx_ppe_crc(0x04c11db7, key, sizeof(key)) & 0xff;
 	slot[1] = ZX_PPE_HASH0_SIZE + (zx_ppe_crc(0x1edc6f41, key, sizeof(key)) & 0x7f);
@@ -185,29 +201,36 @@ static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
  * Classifier entry: rewrite index, egress port and forward flag, then the
  * key. Words 1-3 are the same constants in every entry of the stock
  * firmware, and so is the 0x44 in word 0.
+ * Returns the number of 32-bit words populated (9 for IPv4, 15 for IPv6).
  */
-static void zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow,
-			      int brport, u32 w[9])
+static int zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow,
+			     int brport, u32 w[15])
 {
-	u8 key[20] = {};
-	u16 hw[7];
-	int i;
+	u8 rule = t->is_v6 ? ZX_PPE_V6_RULE : ZX_PPE_V4_RULE;
+	u8 key[44] = {};
+	u16 hw[19];
+	int i, n, key_words;
 
-	zx_ppe_halfwords(t, hw);
-	/* valid, extract index 9, upstream */
-	zx_ppe_put_bits(key, 0, 8, 0x40 | ZX_PPE_V4_INDEX);
-	for (i = 0; i < 7; i++)
+	n = zx_ppe_halfwords(t, hw);
+	/* valid (bit 6), upstream (bit 5 = 0), rule_id[7:4] in bits 3:0;
+	 * rule_id[3:0] lives in w[3] bits 31:28 (0x80000000 for 0x98).
+	 */
+	zx_ppe_put_bits(key, 0, 8, 0x40 | (rule >> 4));
+	for (i = 0; i < n; i++)
 		zx_ppe_put_bits(key, 24 + 16 * i, 16, hw[i]);
 	w[0] = FIELD_PREP(ZX_CLA_W0_FLOW, flow) | ZX_CLA_W0_FWD |
 	       FIELD_PREP(ZX_CLA_W0_EGRESS, brport) | ZX_CLA_W0_BITS;
 	w[1] = 0xfa11c000;
 	w[2] = 0x00000608;
-	w[3] = 0x80000000;
-	for (i = 0; i < 5; i++)
+	w[3] = (u32)(rule & 0xf) << 28;
+	key_words = t->is_v6 ? 11 : 5;
+	for (i = 0; i < key_words; i++)
 		w[4 + i] = get_unaligned_le32(key + 4 * i);
+	return 4 + key_words;
 }
 
 struct zx_ppe_rewrite {
+	bool	is_v6;
 	bool	sip, dip, sport, dport;
 	__be16	new_sport, new_dport;
 	u8	subnet;
@@ -225,9 +248,9 @@ static void zx_ppe_flow_entry(const struct zx_ppe_rewrite *r, u32 w[3])
 		zx_ppe_put_bits(b, 2, 16, be16_to_cpu(r->new_dport));
 	if (r->sport)
 		zx_ppe_put_bits(b, 18, 16, be16_to_cpu(r->new_sport));
-	zx_ppe_put_bits(b, 34, 1, 1);			/* decrement TTL */
-	zx_ppe_put_bits(b, 35, 1, 1);			/* update L4 checksum */
-	zx_ppe_put_bits(b, 36, 1, 1);			/* update IP checksum */
+	zx_ppe_put_bits(b, 34, 1, 1);			/* decrement TTL / Hop Limit */
+	zx_ppe_put_bits(b, 35, 1, !r->is_v6);		/* update L4 checksum */
+	zx_ppe_put_bits(b, 36, 1, !r->is_v6);		/* update IPv4 checksum */
 	zx_ppe_put_bits(b, 37, 1, r->dport);
 	zx_ppe_put_bits(b, 38, 1, r->sport);
 	zx_ppe_put_bits(b, 39, 1, r->dip);
@@ -316,11 +339,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	struct net_device *odev = NULL;
 	struct zx_ppe_entry *e;
 	struct ethhdr eth = {};
-	__be32 new_saddr, new_daddr;
+	__be32 new_saddr = 0, new_daddr = 0;
 	bool is_wifi_ingress = false;
 	u16 slot[2];
 	u32 w[17];
-	int i, ret, brport, subnet, flow, nh;
+	int i, ret, brport, subnet, flow, nh, hash_words;
 
 	if (rhashtable_lookup_fast(&adapter->ppe_flows, &f->cookie, zx_ppe_ht_params))
 		return -EEXIST;
@@ -349,7 +372,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		struct flow_match_control match;
 
 		flow_rule_match_control(rule, &match);
-		if (match.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+		if (match.key->addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+			t.is_v6 = 0;
+		} else if (match.key->addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
+			t.is_v6 = 1;
+		} else {
 			adapter->ppe_skip_v4++;
 			return -EOPNOTSUPP;
 		}
@@ -362,29 +389,43 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		struct flow_match_basic match;
 
 		flow_rule_match_basic(rule, &match);
-		if (match.key->n_proto != htons(ETH_P_IP))
+		if (match.key->n_proto != htons(t.is_v6 ? ETH_P_IPV6 : ETH_P_IP))
 			return -EOPNOTSUPP;
 		t.proto = match.key->ip_proto;
 	}
 	if (t.proto != IPPROTO_TCP && t.proto != IPPROTO_UDP)
 		return -EOPNOTSUPP;
 
-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
-	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
 		return -EOPNOTSUPP;
-	{
+	if (t.is_v6) {
+		struct flow_match_ipv6_addrs addrs;
+		struct flow_match_ports ports;
+
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
+			return -EOPNOTSUPP;
+		flow_rule_match_ipv6_addrs(rule, &addrs);
+		flow_rule_match_ports(rule, &ports);
+		t.v6.saddr = addrs.key->src;
+		t.v6.daddr = addrs.key->dst;
+		t.sport = ports.key->src;
+		t.dport = ports.key->dst;
+	} else {
 		struct flow_match_ipv4_addrs addrs;
 		struct flow_match_ports ports;
 
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
+			return -EOPNOTSUPP;
 		flow_rule_match_ipv4_addrs(rule, &addrs);
 		flow_rule_match_ports(rule, &ports);
-		t.saddr = addrs.key->src;
-		t.daddr = addrs.key->dst;
+		t.v4.saddr = addrs.key->src;
+		t.v4.daddr = addrs.key->dst;
 		t.sport = ports.key->src;
 		t.dport = ports.key->dst;
+		new_saddr = t.v4.saddr;
+		new_daddr = t.v4.daddr;
 	}
-	new_saddr = t.saddr;
-	new_daddr = t.daddr;
+	rw.is_v6 = t.is_v6;
 	rw.new_sport = t.sport;
 	rw.new_dport = t.dport;
 
@@ -396,6 +437,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 				zx_ppe_mangle_eth(act, &eth);
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
+				if (t.is_v6)
+					return -EOPNOTSUPP;
 				/* the value holds the address in network order */
 				if (act->mangle.offset == offsetof(struct iphdr, saddr))
 					new_saddr = (__force __be32)act->mangle.val;
@@ -406,8 +449,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
 			case FLOW_ACT_MANGLE_HDR_TYPE_UDP: {
-				u32 val = be32_to_cpu((__force __be32)act->mangle.val);
+				u32 val;
 
+				if (t.is_v6)
+					return -EOPNOTSUPP;
+				val = be32_to_cpu((__force __be32)act->mangle.val);
 				if (act->mangle.offset == 0) {
 					if (act->mangle.mask == ~(__force u32)cpu_to_be32(0xffff))
 						rw.new_dport = cpu_to_be16(val);
@@ -456,10 +502,12 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		return -EOPNOTSUPP;
 	}
 
-	rw.sip = new_saddr != t.saddr;
-	rw.dip = new_daddr != t.daddr;
-	rw.sport = rw.new_sport != t.sport;
-	rw.dport = rw.new_dport != t.dport;
+	if (!t.is_v6) {
+		rw.sip = new_saddr != t.v4.saddr;
+		rw.dip = new_daddr != t.v4.daddr;
+		rw.sport = rw.new_sport != t.sport;
+		rw.dport = rw.new_dport != t.dport;
+	}
 
 	zx_ppe_slots(&t, slot);
 	if (!test_bit(slot[0], adapter->ppe_hash_used))
@@ -502,10 +550,10 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, slot[1], w, 0);
 	if (ret)
 		goto err_nh;
-	zx_ppe_hash_entry(&t, flow, brport, w);
+	hash_words = zx_ppe_hash_entry(&t, flow, brport, w);
 	ret = zx_pp_write(adapter, ZX_CLA_BASE,
 			  slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
-			  slot[1] % ZX_PPE_HASH0_SIZE, w, 9);
+			  slot[1] % ZX_PPE_HASH0_SIZE, w, hash_words);
 	if (ret)
 		goto err_nh;
 
@@ -608,6 +656,22 @@ static const u32 zx_ppe_v4_rule[16] = {
 	0x0fffffff, 0, 0, 0, 0, 0, 0, 0x00700000, 0x00092492,
 };
 
+/* IPv6 TCP/UDP extract index 10 (slot 0 -> rule 0x00, nomactch_cfg=1 -> CPU)
+ * and 19-window extract rule (17 words: w[16] carries offset_type[10..19]).
+ */
+static const u32 zx_ppe_v6_index[5] = {
+	0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c,
+	0x00150001,
+};
+
+static const u32 zx_ppe_v6_rule[17] = {
+	0xe1828406, 0x16284880, 0x01e3868c, 0x80264889,
+	0xfff00000, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+	0xffffffff, 0x0fffffff, 0x01300000, 0xdb6db6db,
+	0x016b6db6,
+};
+
 static const u32 zx_ppe_sub[2] = { 0xfc000000, 0x00001fff };
 
 /* classifier L3 MTU and actions, packet modifier padding of short frames.
@@ -643,14 +707,13 @@ static const u32 zx_ppe_reg_vals[4] = { 0x7fff, 4, 0x7fff7fff, 0x3d };
 void zx_update_traps(struct zx_eth_adapter *adapter)
 {
 	void __iomem *base = adapter->base;
-	bool sw, fwd, v6;
+	bool sw, fwd;
 	u32 val;
 
 	spin_lock(&adapter->trap_lock);
 	sw = READ_ONCE(adapter->sw_members);
 	fwd = READ_ONCE(adapter->ppe_active) || sw;
-	v6 = READ_ONCE(adapter->ppe_active) || !sw;
-	writel((fwd ? 0 : ETH_P_IP << 16) | (v6 ? ETH_P_IPV6 : 0),
+	writel(fwd ? 0 : (ETH_P_IP << 16 | ETH_P_IPV6),
 	       base + ZX_SPA_TRAP_ETH_TYPE);
 	val = readl(base + ZX_SPA_UP_REG_PKT_EN + 8);
 	if (fwd)
@@ -733,6 +796,12 @@ static int zx_ppe_start(struct zx_eth_adapter *adapter)
 	if (!ret)
 		ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_INDEX,
 				  ZX_PPE_V4_INDEX, zx_ppe_v4_index, 5);
+	if (!ret)
+		ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE,
+				  ZX_PPE_V6_RULE, zx_ppe_v6_rule, 17);
+	if (!ret)
+		ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_INDEX,
+				  ZX_PPE_V6_INDEX, zx_ppe_v6_index, 5);
 	if (ret) {
 		for (i = 0; i < ARRAY_SIZE(zx_ppe_regs); i++)
 			writel(adapter->ppe_saved[i], base + zx_ppe_regs[i]);
@@ -770,6 +839,8 @@ static void zx_ppe_stop(struct zx_eth_adapter *adapter)
 
 	rhashtable_free_and_destroy(&adapter->ppe_flows, zx_ppe_flush, adapter);
 	rhashtable_init(&adapter->ppe_flows, &zx_ppe_ht_params);
+	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_INDEX, ZX_PPE_V6_INDEX, NULL, 0);
+	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE, ZX_PPE_V6_RULE, NULL, 0);
 	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_INDEX, ZX_PPE_V4_INDEX, NULL, 0);
 	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE, ZX_PPE_V4_RULE, NULL, 0);
 	for (i = 0; i < ARRAY_SIZE(zx_ppe_regs); i++)

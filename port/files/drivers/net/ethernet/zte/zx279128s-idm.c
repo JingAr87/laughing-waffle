@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
@@ -457,51 +458,72 @@ static u32 zx_idm_tx_reclaim_locked(struct zx_eth_adapter *adapter,
 }
 
 static bool zx_idm_check_l3_ul_raw(struct zx_eth_adapter *adapter,
+				   __be16 eth_proto,
 				   const u8 *ip_ptr, unsigned int ip_len)
 {
 	struct zx_ppe_tuple t = {};
-	const struct iphdr *iph;
-	unsigned int ihl;
+	unsigned int l4_off;
+	u8 proto;
 
 	if (!READ_ONCE(adapter->ppe_active))
 		return false;
-	if (unlikely(ip_len < sizeof(struct iphdr)))
-		return false;
 
-	iph = (const struct iphdr *)ip_ptr;
-	if (iph->version != 4 || iph->ihl != 5)
-		return false;
-	if (iph->frag_off & htons(IP_MF | IP_OFFSET))
-		return false;
+	if (eth_proto == htons(ETH_P_IP)) {
+		const struct iphdr *iph;
 
-	ihl = iph->ihl * 4;
-	if (iph->protocol == IPPROTO_TCP) {
+		if (unlikely(ip_len < sizeof(struct iphdr)))
+			return false;
+		iph = (const struct iphdr *)ip_ptr;
+		if (iph->version != 4 || iph->ihl != 5)
+			return false;
+		if (iph->frag_off & htons(IP_MF | IP_OFFSET))
+			return false;
+		l4_off = iph->ihl * 4;
+		proto = iph->protocol;
+		t.is_v6 = 0;
+		t.v4.saddr = iph->saddr;
+		t.v4.daddr = iph->daddr;
+	} else if (eth_proto == htons(ETH_P_IPV6)) {
+		const struct ipv6hdr *ip6h;
+
+		if (unlikely(ip_len < sizeof(struct ipv6hdr)))
+			return false;
+		ip6h = (const struct ipv6hdr *)ip_ptr;
+		if (ip6h->version != 6)
+			return false;
+		l4_off = sizeof(struct ipv6hdr);
+		proto = ip6h->nexthdr;
+		t.is_v6 = 1;
+		t.v6.saddr = ip6h->saddr;
+		t.v6.daddr = ip6h->daddr;
+	} else {
+		return false;
+	}
+
+	if (proto == IPPROTO_TCP) {
 		const struct tcphdr *th;
 
-		if (unlikely(ip_len < ihl + sizeof(struct tcphdr)))
+		if (unlikely(ip_len < l4_off + sizeof(struct tcphdr)))
 			return false;
-		th = (const struct tcphdr *)(ip_ptr + ihl);
+		th = (const struct tcphdr *)(ip_ptr + l4_off);
 		/* Keep SYN/FIN/RST on the Linux stack for conntrack */
 		if (th->syn || th->fin || th->rst)
 			return false;
 		t.sport = th->source;
 		t.dport = th->dest;
-	} else if (iph->protocol == IPPROTO_UDP) {
+	} else if (proto == IPPROTO_UDP) {
 		const struct udphdr *uh;
 
-		if (unlikely(ip_len < ihl + sizeof(struct udphdr)))
+		if (unlikely(ip_len < l4_off + sizeof(struct udphdr)))
 			return false;
-		uh = (const struct udphdr *)(ip_ptr + ihl);
+		uh = (const struct udphdr *)(ip_ptr + l4_off);
 		t.sport = uh->source;
 		t.dport = uh->dest;
 	} else {
 		return false;
 	}
 
-	t.proto = iph->protocol;
-	t.saddr = iph->saddr;
-	t.daddr = iph->daddr;
-
+	t.proto = proto;
 	return rhashtable_lookup_fast(&adapter->ppe_wifi_ul_flows, &t,
 				      zx_ppe_ul_ht_params) != NULL;
 }
@@ -509,11 +531,17 @@ static bool zx_idm_check_l3_ul_raw(struct zx_eth_adapter *adapter,
 static bool zx_idm_check_l3_ul(struct zx_eth_adapter *adapter,
 			       struct sk_buff *skb)
 {
-	if (skb->protocol != htons(ETH_P_IP))
+	unsigned int min_len;
+
+	if (skb->protocol == htons(ETH_P_IP))
+		min_len = sizeof(struct iphdr);
+	else if (skb->protocol == htons(ETH_P_IPV6))
+		min_len = sizeof(struct ipv6hdr);
+	else
 		return false;
-	if (unlikely(!pskb_may_pull(skb, sizeof(struct iphdr))))
+	if (unlikely(!pskb_may_pull(skb, min_len)))
 		return false;
-	return zx_idm_check_l3_ul_raw(adapter, skb->data, skb->len);
+	return zx_idm_check_l3_ul_raw(adapter, skb->protocol, skb->data, skb->len);
 }
 
 static bool zx_idm_tx_submit(struct zx_eth_adapter *adapter,
@@ -643,7 +671,8 @@ bool zx_idm_wifi_rx(struct sk_buff *skb)
 			return false;
 		}
 	} else if (READ_ONCE(idm_l2_ul_enable) &&
-		   skb->protocol == htons(ETH_P_IP) &&
+		   (skb->protocol == htons(ETH_P_IP) ||
+		    skb->protocol == htons(ETH_P_IPV6)) &&
 		   (READ_ONCE(adapter->sw_members) & BIT(ZX_IDM_BRPORT(idm_port))) &&
 		   zx_idm_is_lan_mac(adapter, eth->h_dest)) {
 		is_l2 = true;
@@ -709,7 +738,7 @@ bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch)
 		return false;
 
 	eth = (const struct ethhdr *)skb->data;
-	if (eth->h_proto != htons(ETH_P_IP))
+	if (eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6))
 		return false;
 
 	rcu_read_lock();
@@ -734,7 +763,8 @@ bool zx_idm_wifi_rx_8023(struct sk_buff *skb, struct sk_buff_head *batch)
 	ssid = READ_ONCE(adapter->idm_sta_tab[h].ssid);
 
 	if (ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
-		if (!zx_idm_check_l3_ul_raw(adapter, skb->data + ETH_HLEN,
+		if (!zx_idm_check_l3_ul_raw(adapter, eth->h_proto,
+					    skb->data + ETH_HLEN,
 					    skb->len - ETH_HLEN)) {
 			rcu_read_unlock();
 			return false;
@@ -945,7 +975,7 @@ bool zx_idm_wifi_rx_page(struct page *page, dma_addr_t dma,
 		return false;
 
 	eth = (const struct ethhdr *)data;
-	if (eth->h_proto != htons(ETH_P_IP))
+	if (eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6))
 		return false;
 
 	rcu_read_lock();
@@ -970,7 +1000,8 @@ bool zx_idm_wifi_rx_page(struct page *page, dma_addr_t dma,
 	ssid = READ_ONCE(adapter->idm_sta_tab[h].ssid);
 
 	if (ether_addr_equal(eth->h_dest, adapter->idm_br_mac)) {
-		if (!zx_idm_check_l3_ul_raw(adapter, data + ETH_HLEN,
+		if (!zx_idm_check_l3_ul_raw(adapter, eth->h_proto,
+					    data + ETH_HLEN,
 					    len - ETH_HLEN)) {
 			rcu_read_unlock();
 			return false;

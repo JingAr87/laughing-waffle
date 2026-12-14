@@ -11,6 +11,7 @@
 #include <linux/bitmap.h>
 #include <linux/hrtimer.h>
 #include <linux/if_ether.h>
+#include <linux/in6.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/notifier.h>
@@ -230,6 +231,9 @@
 /* IPv4 TCP/UDP: extract index 9 and its rule; hashed with this rule id */
 #define ZX_PPE_V4_INDEX		9
 #define ZX_PPE_V4_RULE		0x98
+/* IPv6 TCP/UDP: extract index 10 and its rule; hashed with rule id 0 */
+#define ZX_PPE_V6_INDEX		10
+#define ZX_PPE_V6_RULE		0x00
 
 /* Word 0 of a classifier hash entry */
 #define ZX_CLA_W0_FLOW		GENMASK(31, 25)	/* packet modifier rewrite index */
@@ -483,9 +487,18 @@ struct zx_eth_adapter {
 };
 
 struct zx_ppe_tuple {
+	u8	is_v6;
 	u8	proto;
-	__be32	saddr, daddr;
+	u16	pad;
 	__be16	sport, dport;
+	union {
+		struct {
+			__be32 saddr, daddr;
+		} v4;
+		struct {
+			struct in6_addr saddr, daddr;
+		} v6;
+	};
 };
 
 /* zx279128s-main.c */
