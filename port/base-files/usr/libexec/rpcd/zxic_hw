@@ -308,6 +308,9 @@ do_switch_band() {
 			sleep 1
 			echo "$PCI_DEV" > /sys/bus/pci/drivers/mt7915e/bind 2>/dev/null
 			sleep 3
+			# Re-apply MPS=256B / MRRS=4096B after rebind
+			[ -w "/sys/bus/pci/devices/$PCI_DEV/config" ] && \
+				printf '\x3f\x59' | dd of="/sys/bus/pci/devices/$PCI_DEV/config" bs=1 seek=136 count=2 conv=notrunc 2>/dev/null
 		fi
 		wifi up
 		sleep 4

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Bring up either MT7916 (14c3:7906) or MT7905/MT7915 (14c3:7915) outside
-# the boot-critical path, binding only the primary PCIe function while
-# drivers_autoprobe is off so the secondary ext-HIF (0x790a or 0x7916) is
-# claimed as hif2 by the primary instance rather than probed in parallel.
+# Bring up either MT7916 (14c3:7906 + 790a) or MT7905/MT7915 (14c3:7915 + 7916)
+# outside the boot-critical path. Bind the secondary ext-HIF (mt7915e_hif) FIRST
+# so mt7915_pci_init_hif2() claims it as hif2 during primary probe, then lift
+# PCIe MPS/MRRS and link speed to Gen 2 (5.0 GT/s) after firmware download.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 DEFER=${1:-25}
 log() { echo "wifi-on: $*" > /dev/kmsg; }
@@ -43,6 +43,18 @@ if [ -e /sys/module/mt7915e/parameters/enable_6ghz ]; then
 	fi
 fi
 
+# Bind secondary ext-HIF (0x790a for MT7916AN, 0x7916 for MT7905DAN/MT7915)
+# FIRST so mt7915_pci_init_hif2() finds it in hif_list during primary probe.
+if [ -d /sys/bus/pci/drivers/mt7915e_hif ]; then
+	for d in /sys/bus/pci/devices/*; do
+		devid="$(cat "$d/device" 2>/dev/null)"
+		[ "$devid" = "0x790a" ] || [ "$devid" = "0x7916" ] || continue
+		[ -e "$d/driver" ] && continue
+		log "binding ${d##*/} ($devid) to mt7915e_hif"
+		echo "${d##*/}" > /sys/bus/pci/drivers/mt7915e_hif/bind
+	done
+fi
+
 # Bind primary PCIe function (0x7906 for MT7916AN, 0x7915 for MT7905DAN/MT7915)
 for d in /sys/bus/pci/devices/*; do
 	devid="$(cat "$d/device" 2>/dev/null)"
@@ -64,6 +76,36 @@ if [ -w /sys/kernel/debug/ieee80211/phy0/mt76/sys_recovery ] && grep -qs 0x7915 
 	echo 7 > /sys/kernel/debug/ieee80211/phy0/mt76/sys_recovery
 	sleep 8
 fi
+
+# Post-FW-load PCIe tuning: raise MPS (128B -> 256B) & MRRS (512B -> 4096B)
+# and retrain ZX279128S/R root ports from Gen 1 (2.5 GT/s) to Gen 2 (5.0 GT/s).
+# Keeping Gen 1 during probe/FW download preserves boot stability while
+# unlocking 2x PCIe bandwidth (4.0 Gbps raw per link) for Mini-WED traffic.
+for d in /sys/bus/pci/devices/*; do
+	[ -w "$d/config" ] || continue
+	ven="$(cat "$d/vendor" 2>/dev/null)"
+	dev="$(cat "$d/device" 2>/dev/null)"
+	if [ "$ven" = "0x1cf2" ] && [ "$dev" = "0x6830" ]; then
+		# Root Port (PCIe cap @ 0x70): DevCtl @ 0x78, LnkCtl @ 0x80, LnkCtl2 @ 0xa0
+		printf '\x3f\x50' | dd of="$d/config" bs=1 seek=120 count=2 conv=notrunc 2>/dev/null
+		if [ "$(cat "$d/max_link_speed" 2>/dev/null)" = "5.0 GT/s PCIe" ]; then
+			printf '\x02\x00' | dd of="$d/config" bs=1 seek=160 count=2 conv=notrunc 2>/dev/null
+			printf '\x20\x0c' | dd of="$d/config" bs=1 seek=128 count=2 conv=notrunc 2>/dev/null
+		fi
+	elif [ "$ven" = "0x14c3" ]; then
+		case "$dev" in
+			0x7906|0x790a|0x7915|0x7916)
+				# MT7915/MT7916 EP (PCIe cap @ 0x80): DevCtl @ 0x88 -> MPS=256B, MRRS=4096B
+				printf '\x3f\x59' | dd of="$d/config" bs=1 seek=136 count=2 conv=notrunc 2>/dev/null
+				;;
+		esac
+	fi
+done
+sleep 1
+for d in /sys/bus/pci/devices/*; do
+	[ "$(cat "$d/vendor" 2>/dev/null)" = "0x14c3" ] || continue
+	log "PCIe ${d##*/}: $(cat "$d/current_link_speed" 2>/dev/null) x$(cat "$d/current_link_width" 2>/dev/null)"
+done
 
 # Reload fw4 after netifd creates phy0-ap0/phy1-ap0 so both Wi-Fi interfaces
 # are added to the nftables flowtable (S19firewall runs before deferred Wi-Fi bind),
