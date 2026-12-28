@@ -1,0 +1,25 @@
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -1527,4 +1527,13 @@
+ 	  This driver can also be built as a module. If so, the module will
+ 	  be called i2c-virtio.
+ 
++config I2C_ZX279127
++	tristate "ZTE/Sanechips ZX279127/ZX279128S I2C adapter"
++	depends on OF || COMPILE_TEST
++	help
++	  Support for the ZTE/Sanechips ZX279127/ZX279128S I2C master
++	  controller used for BOSA-on-Board (BoB) optical transceivers.
++
++	  This driver can also be built as a module (i2c-zx279127).
++
+ endmenu
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -150,5 +150,6 @@
+ obj-$(CONFIG_SCx200_ACB)	+= scx200_acb.o
+ obj-$(CONFIG_I2C_FSI)		+= i2c-fsi.o
+ obj-$(CONFIG_I2C_VIRTIO)	+= i2c-virtio.o
++obj-$(CONFIG_I2C_ZX279127)	+= i2c-zx279127.o
+ 
+ ccflags-$(CONFIG_I2C_DEBUG_BUS) := -DDEBUG

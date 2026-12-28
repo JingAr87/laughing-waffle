@@ -1,0 +1,23 @@
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -34,4 +34,13 @@
+ 	  branch's re/ffe/ for the RE basis.
+ 
+ 	  If unsure, say Y on this board.
++
++config ZX279128S_GPON
++	tristate "ZTE/Sanechips ZX279128S GPON MAC & SERDES driver (opt-in)"
++	depends on OF || COMPILE_TEST
++	select MFD_SYSCON
++	help
++	  Modular GPON MAC and SERDES driver for ZTE ZX279128S ONTs
++	  (e.g. ZTE ZXHN F6600P). Loaded on demand when GPON is enabled.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -2,3 +2,4 @@
+ obj-$(CONFIG_ZX279128S_ETH) += zx279128s-eth.o
+ zx279128s-eth-y := zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o zx279128s-idm.o
+ zx279128s-eth-$(CONFIG_ZX_FFE) += zx279128s-ffe.o
++obj-$(CONFIG_ZX279128S_GPON) += zx279128s-gpon.o

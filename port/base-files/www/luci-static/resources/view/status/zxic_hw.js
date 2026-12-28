@@ -37,6 +37,13 @@ var callSetCpuOc = rpc.declare({
 	expect: {}
 });
 
+var callSetGpon = rpc.declare({
+	object: 'zxic_hw',
+	method: 'set_gpon',
+	params: [ 'enabled', 'tx_disable', 'gpon_sn', 'ploam_pwd', 'led_control' ],
+	expect: {}
+});
+
 function fmtTemp(mc) {
 	if (!mc || mc <= 0) return 'N/A';
 	return (mc / 1000).toFixed(1) + ' °C';
@@ -430,6 +437,110 @@ return view.extend({
 			}
 		}
 
+		// Opt-in GPON Optics & MAC status (F6600P only)
+		var gponSec = document.getElementById('zxic-gpon-sec');
+		var gponBox = document.getElementById('zxic-gpon');
+		var gponCfg = document.getElementById('zxic-gpon-cfg');
+		if (gponSec && gponBox && st.gpon) {
+			var g = st.gpon;
+			if (!g.supported) {
+				gponSec.style.display = 'none';
+			} else {
+				gponSec.style.display = '';
+				gponBox.innerHTML = '';
+				var isEn = !!g.enabled;
+
+				// Populate static settings form once so live polling never clobbers user typing
+				if (gponCfg && !gponCfg.dataset.init) {
+					gponCfg.dataset.init = '1';
+					var snIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-sn', 'class': 'cbi-input-text', 'style': 'width:170px;', 'value': g.cfg_sn || 'auto', 'placeholder': 'auto or ZTEGxxxxxxxx' });
+					var pwdIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-pwd', 'class': 'cbi-input-text', 'style': 'width:190px;', 'value': g.cfg_pwd || '', 'placeholder': 'ASCII (<=10) or hex' });
+					var txChk = E('input', { 'type': 'checkbox', 'id': 'zxic-gpon-tx', 'checked': (g.cfg_tx_disable === 0) ? 'checked' : null });
+					var ledChk = E('input', { 'type': 'checkbox', 'id': 'zxic-gpon-led', 'checked': (g.cfg_led_control !== 0) ? 'checked' : null });
+					gponCfg.appendChild(E('div', { 'style': 'margin-bottom:10px;padding:10px 12px;border:1px solid #ddd;border-radius:4px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
+						E('label', { 'style': 'font-weight:600;' }, ['Serial: ', snIn]),
+						E('label', { 'style': 'font-weight:600;' }, ['PLOAM Password: ', pwdIn]),
+						E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [txChk, 'TX Laser ON']),
+						E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [ledChk, 'PON/LOS LEDs']),
+						E('button', {
+							'class': 'btn cbi-button cbi-button-apply',
+							'click': function() {
+								var sn = (document.getElementById('zxic-gpon-sn').value || 'auto').trim();
+								var pwd = document.getElementById('zxic-gpon-pwd').value || '';
+								var txDis = document.getElementById('zxic-gpon-tx').checked ? 0 : 1;
+								var ledEn = document.getElementById('zxic-gpon-led').checked ? 1 : 0;
+								callSetGpon(1, txDis, sn, pwd, ledEn).then(function(res) {
+									ui.addNotification(null, E('p', res.message || res.error || 'Saved'), res.ok ? 'info' : 'danger');
+								});
+							}
+						}, 'Save & Apply GPON')
+					]));
+				}
+
+				gponBox.appendChild(E('div', { 'style': 'margin-bottom:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
+					E('span', { 'style': 'font-weight:600;' }, 'GPON Subsystem (Opt-In):'),
+					E('span', {
+						'style': 'display:inline-block;padding:2px 10px;border-radius:4px;font-weight:700;color:#fff;background:' + (isEn ? '#188038' : '#666') + ';'
+					}, isEn ? 'Enabled' : 'Disabled (0 RAM / Modules Unloaded)'),
+					E('button', {
+						'class': 'btn cbi-button ' + (isEn ? 'cbi-button-negative' : 'cbi-button-apply'),
+						'click': function() {
+							var next = isEn ? 0 : 1;
+							var sn = (document.getElementById('zxic-gpon-sn') && document.getElementById('zxic-gpon-sn').value.trim()) || g.cfg_sn || 'auto';
+							var pwd = (document.getElementById('zxic-gpon-pwd') && document.getElementById('zxic-gpon-pwd').value) || '';
+							var txDis = (document.getElementById('zxic-gpon-tx') && document.getElementById('zxic-gpon-tx').checked) ? 0 : 1;
+							var ledEn = (document.getElementById('zxic-gpon-led') && !document.getElementById('zxic-gpon-led').checked) ? 0 : 1;
+							callSetGpon(next, next ? txDis : 1, sn, pwd, ledEn).then(function(res) {
+								ui.addNotification(null, E('p', res.message || res.error || 'Done'), res.ok ? 'info' : 'danger');
+							});
+						}
+					}, isEn ? 'Disable GPON' : 'Enable GPON')
+				]));
+
+				if (isEn) {
+					var ddm = null;
+					try { if (g.ddm_json) ddm = JSON.parse(g.ddm_json); } catch (e) {}
+					var rows = [];
+					if (ddm) {
+						rows.push(E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td', 'style': 'width:24%;font-weight:600;' }, 'Transceiver (BoB)'),
+							E('td', { 'class': 'td' }, (ddm.vendor || '-') + ' ' + (ddm.part || '')),
+							E('td', { 'class': 'td', 'style': 'width:24%;font-weight:600;' }, 'Module Temp / VCC'),
+							E('td', { 'class': 'td' }, Number(ddm.temp_c).toFixed(2) + ' °C  /  ' + Number(ddm.vcc_v).toFixed(3) + ' V')
+						]));
+						rows.push(E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'RX Optical Power'),
+							E('td', { 'class': 'td' }, Number(ddm.rx_dbm).toFixed(2) + ' dBm'),
+							E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'TX Optical Power / Bias'),
+							E('td', { 'class': 'td' }, Number(ddm.tx_dbm).toFixed(2) + ' dBm  (' + Number(ddm.bias_ma).toFixed(2) + ' mA)')
+						]));
+						rows.push(E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'Optical Flags'),
+							E('td', { 'class': 'td', 'colspan': '3' },
+								'TX_DISABLE=' + (ddm.tx_disable ? 'ON (Safe)' : 'OFF') +
+								'  |  RX_SD=' + (ddm.rx_sd ? '1' : '0') +
+								'  |  LOS=' + (ddm.los ? '1' : '0') +
+								'  |  TX_FAULT=' + (ddm.tx_fault ? '1' : '0') +
+								'  (' + (ddm.status_reg || '') + ')')
+						]));
+					} else {
+						rows.push(E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td', 'colspan': '4', 'style': 'color:#666;' }, 'Waiting for /dev/i2c-0 DDM readout...')
+						]));
+					}
+					if (g.mac_loaded) {
+						rows.push(E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'GPON MAC State / ONU-ID'),
+							E('td', { 'class': 'td' }, (g.mac_state || 'O1') + '  (ONU-ID: ' + (g.onu_id || 'unassigned') + ', OMCC: ' + (g.omcc_port || '0') + ', SERDES: ' + (g.serdes_ready === '1' ? 'Ready' : 'No Sync') + ')'),
+							E('td', { 'class': 'td', 'style': 'font-weight:600;' }, 'Serial / T-CONT / GEM'),
+							E('td', { 'class': 'td' }, (g.serial || '-') + '  |  T-CONT ' + (g.tcont || '0') + ' / GEM ' + (g.gem_port || '0') + '  (PLOAM RX ' + (g.rx_ploam_cnt || '0') + ' / TX ' + (g.tx_ploam_cnt || '0') + ')')
+						]));
+					}
+					gponBox.appendChild(E('table', { 'class': 'table' }, rows));
+				}
+			}
+		}
+
 		// Dual-slot firmware status
 		var fwBox = document.getElementById('zxic-fwslot');
 		if (fwBox && st.fwslot) {
@@ -500,6 +611,12 @@ return view.extend({
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, 'Radio 1 Band Switcher (5 GHz ↔ 6 GHz Wi-Fi 6E)'),
 				E('div', { 'id': 'zxic-band6g' })
+			]),
+
+			E('div', { 'class': 'cbi-section', 'id': 'zxic-gpon-sec', 'style': 'display:none;' }, [
+				E('h3', {}, 'GPON Optics & MAC Status (Opt-In)'),
+				E('div', { 'id': 'zxic-gpon' }),
+				E('div', { 'id': 'zxic-gpon-cfg' })
 			]),
 
 			E('div', { 'class': 'cbi-section' }, [

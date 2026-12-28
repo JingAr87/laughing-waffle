@@ -142,6 +142,7 @@
 #define  ZX_RX_REL_QUEUE	GENMASK(2, 0)
 #define  ZX_RX_REL_CLASS	BIT(3)
 #define  ZX_RX_REL_COUNT	GENMASK(13, 4)
+#define  ZX_RX_REL_BANK		BIT(14)
 
 /* Buffer management unit */
 #define ZX_BMU_BASE		(ZX_TM_BASE + 0x8000)
@@ -171,8 +172,10 @@
 #define ZX_DMA_RX_IRQ_TIMER	(ZX_DMA_BASE + 0x30)	/* in 20 ns ticks */
 #define ZX_DMA_RX_IRQ_FRAMES	(ZX_DMA_BASE + 0x34)
 #define ZX_DMA_RING_CFG		(ZX_DMA_BASE + 0x3c)
-#define ZX_DMA_AREA50		(ZX_DMA_BASE + 0x50)	/* 1 MiB area, use unknown */
-#define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* ring of frames to send */
+#define ZX_DMA_AREA50		(ZX_DMA_BASE + 0x50)	/* Ring 0: upstream PON/OMCI TX ring */
+#define ZX_DMA_PON_TX_START	(ZX_DMA_BASE + 0x54)
+#define ZX_DMA_PON_TX_DONE	(ZX_DMA_BASE + 0x58)
+#define ZX_DMA_TX_RING		(ZX_DMA_BASE + 0x60)	/* Ring 1: downstream UNI/ETH TX ring */
 #define ZX_DMA_TX_START		(ZX_DMA_BASE + 0x64)
 #define ZX_DMA_RX_QUEUE_CNT(q)	(ZX_DMA_BASE + 0x100 + ((q) * 4))
 
@@ -278,9 +281,11 @@
 #define ZX_RX_OFFSET		0xa00000
 #define ZX_AREA50_OFFSET	0xb00000
 #define ZX_TX_OFFSET		0xc00000
-/* RX ring of queue q at ZX_RX_OFFSET + q * 16 KiB (1024 descriptors) */
+/* RX ring of queue q at ZX_RX_OFFSET + bank * 0x20000 + q * 16 KiB (1024 descriptors) */
 #define ZX_RX_QUEUE_STRIDE	0x4000
 #define ZX_RX_QUEUES		8
+#define ZX_RX_BANKS		2
+#define ZX_RX_BANK_STRIDE	(ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE)
 #define ZX_DMA_TX_DONE		(ZX_DMA_BASE + 0x68)
 
 struct zx_eth_adapter;
@@ -337,6 +342,8 @@ struct zx_eth_adapter {
 	dma_addr_t		buf_pool_dma;
 	void			*ring_arena;
 	dma_addr_t		ring_arena_dma;
+	void			*pon_tx_ring;
+	dma_addr_t		pon_tx_ring_dma;
 	void			*tx_ring;
 	dma_addr_t		tx_ring_dma;
 	void			*rx_ring;
@@ -346,6 +353,8 @@ struct zx_eth_adapter {
 	void			*tab1;
 	dma_addr_t		tab1_dma;
 
+	u32			pon_tx_cur_idx;
+	u32			pon_tx_pending;
 	u32			tx_cur_idx;
 	u32			tx_pending;
 	u32			tx_complete_cnt;
@@ -363,8 +372,8 @@ struct zx_eth_adapter {
 	u32			bmu_alloc_late;		/* buffers of timed-out requests */
 	bool			bmu_alloc_pending;
 	u32			bmu_free_fail;
-	u32			rx_cur_idx[ZX_RX_QUEUES];
-	bool			rx_synced[ZX_RX_QUEUES];
+	u32			rx_cur_idx[ZX_RX_BANKS][ZX_RX_QUEUES];
+	bool			rx_synced[ZX_RX_BANKS][ZX_RX_QUEUES];
 	u32			rx_resync_cnt;
 	u32			rx_alias_cnt;
 	u32			rx_nobuf_cnt;
@@ -484,6 +493,13 @@ struct zx_eth_adapter {
 	atomic_t		idm_wed_tx_recycle;
 	u32			idm_wed_rx_pkts;
 	atomic_t		idm_wed_rx_recycle;
+
+	/* Optional modular GPON (omci + pon0) data path hooks */
+	struct net_device	*pon_omci_dev;
+	struct net_device	*pon_dev;
+	void			(*pon_rx_omci)(struct net_device *dev,
+					       const u8 *data, unsigned int len,
+					       u16 gem_port);
 };
 
 struct zx_ppe_tuple {
@@ -504,6 +520,18 @@ struct zx_ppe_tuple {
 /* zx279128s-main.c */
 bool zx_eth_is_port(const struct net_device *dev);
 void zx_set_trap_dmac(struct zx_eth_adapter *adapter, int idx, const u8 *mac);
+
+struct zx_pon_ops {
+	struct net_device *omci_dev;
+	struct net_device *pon_dev;
+	void (*rx_omci)(struct net_device *dev, const u8 *data,
+			unsigned int len, u16 gem_port);
+};
+
+int zx_eth_register_pon(const struct zx_pon_ops *ops);
+void zx_eth_unregister_pon(void);
+netdev_tx_t zx_eth_pon_xmit(struct sk_buff *skb, struct net_device *netdev,
+			    u32 desc0, u32 desc1, bool pad_eth);
 
 /* zx279128s-ppe.c */
 extern const struct rhashtable_params zx_ppe_ht_params;

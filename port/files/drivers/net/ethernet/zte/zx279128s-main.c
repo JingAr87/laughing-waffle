@@ -119,8 +119,8 @@ out:
  * space is used up.  So count the slots per class and release each class
  * separately, as the vendor driver does.
  */
-static int zx_rx_release(struct zx_eth_adapter *adapter, int q, int class,
-			 u32 n)
+static int zx_rx_release(struct zx_eth_adapter *adapter, int bank, int q,
+			 int class, u32 n)
 {
 	u32 val;
 	int ret;
@@ -129,8 +129,11 @@ static int zx_rx_release(struct zx_eth_adapter *adapter, int q, int class,
 					val, !(val & ZX_RX_REL_BUSY), 1, 5000);
 	if (ret)
 		return ret;
-	writel_relaxed(FIELD_PREP(ZX_RX_REL_COUNT, n) | FIELD_PREP(ZX_RX_REL_CLASS, class) |
-		       FIELD_PREP(ZX_RX_REL_QUEUE, q), adapter->base + ZX_RX_REL_DATA);
+	writel_relaxed(FIELD_PREP(ZX_RX_REL_BANK, bank) |
+		       FIELD_PREP(ZX_RX_REL_COUNT, n) |
+		       FIELD_PREP(ZX_RX_REL_CLASS, class) |
+		       FIELD_PREP(ZX_RX_REL_QUEUE, q),
+		       adapter->base + ZX_RX_REL_DATA);
 	writel(ZX_RX_REL_BUSY, adapter->base + ZX_RX_REL_CTRL);
 	return 0;
 }
@@ -569,21 +572,27 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	writel(17, base + 0x3a00e0);
 
 	/* 5. DMA descriptor rings */
+	memset(adapter->pon_tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
 	memset(adapter->tx_ring, 0, ZX_NUM_TX_DESC * ZX_DESC_SIZE);
-	memset(adapter->rx_ring, 0, ZX_RX_QUEUES * ZX_RX_QUEUE_STRIDE);
+	memset(adapter->rx_ring, 0, ZX_RX_BANKS * ZX_RX_BANK_STRIDE);
+	adapter->pon_tx_cur_idx = 0;
+	adapter->pon_tx_pending = 0;
 	adapter->tx_cur_idx = 0;
 	for (i = 0; i < ZX_RX_QUEUES; i++) {
-		adapter->rx_cur_idx[i] = 0;
-		adapter->rx_synced[i] = false;
+		adapter->rx_cur_idx[0][i] = 0;
+		adapter->rx_cur_idx[1][i] = 0;
+		adapter->rx_synced[0][i] = false;
+		adapter->rx_synced[1][i] = false;
 	}
 	adapter->tx_pending = 0;
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
 
-	writel((u32)adapter->ring_arena_dma + (ZX_AREA50_OFFSET - ZX_TAB0_OFFSET), base + ZX_DMA_AREA50);
+	writel((u32)adapter->pon_tx_ring_dma, base + ZX_DMA_AREA50);
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
 	writel(0x00400040,             base + ZX_DMA_RING_CFG);
+	readl(base + ZX_DMA_PON_TX_DONE);
 	readl(base + ZX_DMA_TX_DONE);
 
 	dma_wmb();
@@ -715,7 +724,138 @@ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
 			if (adapter->ports[p] && netif_queue_stopped(adapter->ports[p]))
 				netif_wake_queue(adapter->ports[p]);
 	}
+	if (unlikely(adapter->pon_tx_pending)) {
+		u32 pdone = readl_relaxed(adapter->base + ZX_DMA_PON_TX_DONE) & 0xffff;
+		u32 pn = min(pdone, adapter->pon_tx_pending);
+
+		adapter->pon_tx_pending -= pn;
+		if (adapter->pon_tx_pending < ZX_TX_QUEUE_LIMIT) {
+			if (adapter->pon_dev && netif_queue_stopped(adapter->pon_dev))
+				netif_wake_queue(adapter->pon_dev);
+			if (adapter->pon_omci_dev && netif_queue_stopped(adapter->pon_omci_dev))
+				netif_wake_queue(adapter->pon_omci_dev);
+		}
+	}
 }
+
+static struct zx_eth_adapter *zx_pon_adapter;
+
+int zx_eth_register_pon(const struct zx_pon_ops *ops)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+
+	if (!adapter || !ops)
+		return -ENODEV;
+	WRITE_ONCE(adapter->pon_rx_omci, ops->rx_omci);
+	WRITE_ONCE(adapter->pon_omci_dev, ops->omci_dev);
+	WRITE_ONCE(adapter->pon_dev, ops->pon_dev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx_eth_register_pon);
+
+void zx_eth_unregister_pon(void)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+
+	if (!adapter)
+		return;
+	WRITE_ONCE(adapter->pon_omci_dev, NULL);
+	WRITE_ONCE(adapter->pon_dev, NULL);
+	WRITE_ONCE(adapter->pon_rx_omci, NULL);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(zx_eth_unregister_pon);
+
+static void zx_pon_tx_reclaim(struct zx_eth_adapter *adapter)
+{
+	u32 done = readl_relaxed(adapter->base + ZX_DMA_PON_TX_DONE) & 0xffff;
+	u32 n = min(done, adapter->pon_tx_pending);
+
+	adapter->pon_tx_pending -= n;
+	if (adapter->pon_tx_pending < ZX_TX_QUEUE_LIMIT) {
+		if (adapter->pon_dev && netif_queue_stopped(adapter->pon_dev))
+			netif_wake_queue(adapter->pon_dev);
+		if (adapter->pon_omci_dev && netif_queue_stopped(adapter->pon_omci_dev))
+			netif_wake_queue(adapter->pon_omci_dev);
+	}
+}
+
+netdev_tx_t zx_eth_pon_xmit(struct sk_buff *skb, struct net_device *netdev,
+			    u32 desc0, u32 desc1, bool pad_eth)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+	void __iomem *base;
+	unsigned int len = skb->len;
+	__le32 *desc;
+	u32 tx_idx;
+	u8 *buf_ptr;
+	int bp;
+
+	if (unlikely(!adapter) || len == 0 || len > 2032) {
+		dev_kfree_skb_any(skb);
+		dev_dstats_tx_dropped(netdev);
+		return NETDEV_TX_OK;
+	}
+	base = adapter->base;
+
+	spin_lock_bh(&adapter->tx_lock);
+	if (adapter->pon_tx_pending >= ZX_TX_RECLAIM_THRESH)
+		zx_pon_tx_reclaim(adapter);
+	if (adapter->pon_tx_pending >= ZX_TX_QUEUE_LIMIT) {
+		zx_pon_tx_reclaim(adapter);
+		if (adapter->pon_tx_pending >= ZX_TX_QUEUE_LIMIT) {
+			netif_stop_queue(netdev);
+			spin_unlock_bh(&adapter->tx_lock);
+			return NETDEV_TX_BUSY;
+		}
+	}
+	if (pad_eth && skb_put_padto(skb, ETH_ZLEN)) {
+		spin_unlock_bh(&adapter->tx_lock);
+		dev_dstats_tx_dropped(netdev);
+		return NETDEV_TX_OK;
+	}
+	len = skb->len;
+	bp = zx_bmu_alloc_bp(adapter);
+	if (bp < 0 || bp >= ZX_NUM_BUFFERS) {
+		spin_unlock_bh(&adapter->tx_lock);
+		dev_dstats_tx_dropped(netdev);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	buf_ptr = (u8 *)adapter->buffer_pool + ((u32)bp * ZX_BUF_SIZE) + 16;
+	if (skb_copy_bits(skb, 0, buf_ptr, len)) {
+		zx_bmu_free_bp(adapter, bp);
+		spin_unlock_bh(&adapter->tx_lock);
+		dev_dstats_tx_dropped(netdev);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	dma_sync_single_for_device(adapter->dev,
+				   adapter->buf_pool_dma + ((u32)bp * ZX_BUF_SIZE) + 16,
+				   len, DMA_TO_DEVICE);
+
+	tx_idx = adapter->pon_tx_cur_idx % ZX_NUM_TX_DESC;
+	desc = (__le32 *)adapter->pon_tx_ring + tx_idx * (ZX_DESC_SIZE / sizeof(*desc));
+
+	desc[0] = cpu_to_le32(desc0);
+	desc[1] = cpu_to_le32(desc1 | (((u32)(bp & 0x7f)) << 25));
+	desc[2] = cpu_to_le32(0x21000000 | ((len & 0x3fff) << 9) | ((u32)bp >> 7));
+	desc[3] = cpu_to_le32((len & 0x3fff) << 2);
+
+	dma_wmb();
+	writel(1, base + ZX_DMA_PON_TX_START);
+
+	adapter->pon_tx_cur_idx++;
+	adapter->pon_tx_pending++;
+	if (adapter->pon_tx_pending >= ZX_TX_QUEUE_LIMIT)
+		zx_pon_tx_reclaim(adapter);
+	spin_unlock_bh(&adapter->tx_lock);
+	dev_dstats_tx_add(netdev, len);
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+EXPORT_SYMBOL_GPL(zx_eth_pon_xmit);
 
 /* ---- TX path ------------------------------------------------------- */
 
@@ -820,166 +960,212 @@ static bool zx_is_own_addr(struct zx_eth_adapter *adapter, const u8 *addr)
 	return false;
 }
 
+static int zx_eth_rx_ring(struct zx_eth_adapter *adapter, int bank, int q,
+			  u32 avail, int budget)
+{
+	void *ring_base = adapter->rx_ring + bank * ZX_RX_BANK_STRIDE +
+			  q * ZX_RX_QUEUE_STRIDE;
+	int work_done = 0;
+	u32 rel[2] = { 0, 0 };
+
+	while (avail && work_done < budget) {
+		u32 idx = adapter->rx_cur_idx[bank][q] % ZX_NUM_RX_DESC;
+		__le32 *desc = ring_base + idx * ZX_DESC_SIZE;
+		u16 bp, len;
+		u8 b6, src_bp;
+		bool is_omci;
+		int port;
+		struct sk_buff *skb;
+		struct net_device *dest_dev;
+
+		dma_rmb();
+		bp = (((u8 *)desc)[7] >> 1) | ((u16)((u8 *)desc)[8] << 7);
+		len = (le32_to_cpu(desc[3]) >> 2) & 0x3fff;
+		b6 = ((u8 *)desc)[6];
+		is_omci = !!(b6 & 0x04);
+		src_bp = b6 >> 3;
+		port = src_bp ? (src_bp - 1) : 0;
+
+		if (bp >= ZX_NUM_BUFFERS ||
+		    (is_omci ? (len == 0 || len > 2032) : (len < ETH_HLEN || len > 1536))) {
+			u32 scan, idx2, found = 0;
+
+			if (adapter->rx_synced[bank][q]) {
+				/*
+				 * The hardware counted this slot but it
+				 * holds no frame: it can leave a slot
+				 * empty (e.g. when it had no buffer).
+				 * Consume it as the vendor driver does.
+				 * Waiting for it would leave our index
+				 * behind the hardware's for good.
+				 */
+				adapter->rx_bad_cnt++;
+				if (net_ratelimit())
+					dev_warn(adapter->dev,
+						 "rxq%d.%d: skipping slot %u (%08x %08x %08x %08x), %u pending\n",
+						 q, bank, idx, le32_to_cpu(desc[0]),
+						 le32_to_cpu(desc[1]),
+						 le32_to_cpu(desc[2]),
+						 le32_to_cpu(desc[3]), avail);
+				zx_rx_consume(desc, rel);
+				adapter->rx_cur_idx[bank][q]++;
+				work_done++;
+				avail--;
+				if (bp && bp < ZX_NUM_BUFFERS &&
+				    zx_bmu_free_bp(adapter, bp))
+					adapter->bmu_free_fail++;
+				continue;
+			}
+
+			for (scan = 1; scan < ZX_NUM_RX_DESC; scan++) {
+				__le32 *d2;
+				u16 bp2, len2;
+				bool is_omci2;
+
+				idx2 = (idx + scan) % ZX_NUM_RX_DESC;
+				d2 = ring_base + idx2 * ZX_DESC_SIZE;
+				dma_rmb();
+				bp2 = (((u8 *)d2)[7] >> 1) |
+				      ((u16)((u8 *)d2)[8] << 7);
+				len2 = (le32_to_cpu(d2[3]) >> 2) & 0x3fff;
+				is_omci2 = !!(((u8 *)d2)[6] & 0x04);
+				if (bp2 < ZX_NUM_BUFFERS &&
+				    (is_omci2 ? (len2 > 0 && len2 <= 2032) :
+						(len2 >= ETH_HLEN && len2 <= 1536))) {
+					found = 1;
+					break;
+				}
+			}
+			if (!found)
+				break;
+			adapter->rx_cur_idx[bank][q] = idx2;
+			adapter->rx_resync_cnt++;
+			continue;
+		}
+		adapter->rx_synced[bank][q] = true;
+
+		if (bp == 0) {
+			adapter->rx_nobuf_cnt++;
+			zx_rx_consume(desc, rel);
+			adapter->rx_cur_idx[bank][q]++;
+			work_done++;
+			avail--;
+			continue;
+		}
+
+		dma_sync_single_for_cpu(adapter->dev,
+					adapter->buf_pool_dma + ((u32)bp * ZX_BUF_SIZE) + 16,
+					len, DMA_FROM_DEVICE);
+
+		/* OMCI control frames (desc byte 6 bit 2) */
+		if (unlikely(is_omci)) {
+			struct net_device *omci_dev = READ_ONCE(adapter->pon_omci_dev);
+			void (*rx_omci)(struct net_device *, const u8 *, unsigned int, u16) =
+				READ_ONCE(adapter->pon_rx_omci);
+
+			if (omci_dev && rx_omci)
+				rx_omci(omci_dev,
+					adapter->buffer_pool + bp * ZX_BUF_SIZE + 16,
+					len, le32_to_cpu(desc[1]) & 0x0fff);
+			zx_rx_consume(desc, rel);
+			adapter->rx_cur_idx[bank][q]++;
+			work_done++;
+			avail--;
+			if (zx_bmu_free_bp(adapter, bp))
+				adapter->bmu_free_fail++;
+			continue;
+		}
+
+		/* Aliasing detector: frames from one of our own addresses */
+		if (len >= ETH_HLEN) {
+			u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
+
+			if (zx_is_own_addr(adapter, d + ETH_ALEN)) {
+				adapter->rx_alias_cnt++;
+				zx_rx_consume(desc, rel);
+				adapter->rx_cur_idx[bank][q]++;
+				work_done++;
+				avail--;
+				/*
+				 * A frame of our own that the switch
+				 * sent back still has an RX buffer of
+				 * its own: return it, or every such
+				 * frame leaks one BMU buffer.
+				 */
+				if (zx_bmu_free_bp(adapter, bp))
+					adapter->bmu_free_fail++;
+				continue;
+			}
+		}
+
+		/* Deliver to the netdev of the ingress port */
+		if (unlikely(src_bp == 0 && READ_ONCE(adapter->pon_dev))) {
+			dest_dev = READ_ONCE(adapter->pon_dev);
+		} else if (port < ZX_NUM_PORTS) {
+			dest_dev = adapter->ports[port];
+			if (len >= ETH_HLEN &&
+			    (READ_ONCE(adapter->sw_members) & BIT(ZX_BRPORT(port)))) {
+				u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
+
+				zx_idm_learn_lan_mac(adapter, d + ETH_ALEN);
+			}
+		} else if (port == 5 || port == 6) {
+			u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
+
+			dest_dev = zx_idm_resolve_cpu_dev(adapter, port - 5, d);
+			if (dest_dev)
+				adapter->idm_cpu_fallback++;
+		} else {
+			dest_dev = NULL;
+		}
+
+		skb = napi_alloc_skb(&adapter->napi, len);
+		if (skb && dest_dev && (dest_dev->flags & IFF_UP)) {
+			dma_rmb();
+			memcpy(skb_put(skb, len), adapter->buffer_pool +
+			       bp * ZX_BUF_SIZE + 16, len);
+			skb->dev = dest_dev;
+			skb->protocol = eth_type_trans(skb, dest_dev);
+			napi_gro_receive(&adapter->napi, skb);
+			dev_dstats_rx_add(dest_dev, len);
+		} else {
+			if (skb)
+				dev_kfree_skb_any(skb);
+			if (dest_dev)
+				dev_dstats_rx_dropped(dest_dev);
+		}
+
+		zx_rx_consume(desc, rel);
+		adapter->rx_cur_idx[bank][q]++;
+		work_done++;
+		avail--;
+		if (zx_bmu_free_bp(adapter, bp))
+			adapter->bmu_free_fail++;
+	}
+	if (rel[0] || rel[1])
+		dma_wmb();
+	if (rel[0] && zx_rx_release(adapter, bank, q, 0, rel[0]))
+		adapter->rx_rel_fail++;
+	if (rel[1] && zx_rx_release(adapter, bank, q, 1, rel[1]))
+		adapter->rx_rel_fail++;
+	return work_done;
+}
+
 static int zx_eth_rx(struct zx_eth_adapter *adapter, int budget)
 {
 	int work_done = 0, q;
 
 	for (q = ZX_RX_QUEUES - 1; q >= 0 && work_done < budget; q--) {
-		u32 avail = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(q)) & 0xffff;
-		u32 rel[2] = { 0, 0 };
+		u32 cnt = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(q));
+		u32 avail_hi = cnt >> 16;
+		u32 avail_lo = cnt & 0xffff;
 
-		while (avail && work_done < budget) {
-			u32 idx = adapter->rx_cur_idx[q] % ZX_NUM_RX_DESC;
-			__le32 *desc = adapter->rx_ring + q * ZX_RX_QUEUE_STRIDE +
-				       idx * ZX_DESC_SIZE;
-			u16 bp, len;
-			int port;
-			struct sk_buff *skb;
-			struct net_device *dest_dev;
-
-			dma_rmb();
-			bp = (((u8 *)desc)[7] >> 1) | ((u16)((u8 *)desc)[8] << 7);
-			len = (le32_to_cpu(desc[3]) >> 2) & 0x3fff;
-			port = (((u8 *)desc)[6] >> 3) ? ((((u8 *)desc)[6] >> 3) - 1) : 0;
-
-			if (bp >= ZX_NUM_BUFFERS || len < ETH_HLEN || len > 1536) {
-				u32 scan, idx2, found = 0;
-
-				if (adapter->rx_synced[q]) {
-					/*
-					 * The hardware counted this slot but it
-					 * holds no frame: it can leave a slot
-					 * empty (e.g. when it had no buffer).
-					 * Consume it as the vendor driver does.
-					 * Waiting for it would leave our index
-					 * behind the hardware's for good.
-					 */
-					adapter->rx_bad_cnt++;
-					if (net_ratelimit())
-						dev_warn(adapter->dev,
-							 "rxq%d: skipping slot %u (%08x %08x %08x %08x), %u pending\n",
-							 q, idx, le32_to_cpu(desc[0]),
-							 le32_to_cpu(desc[1]),
-							 le32_to_cpu(desc[2]),
-							 le32_to_cpu(desc[3]), avail);
-					zx_rx_consume(desc, rel);
-					adapter->rx_cur_idx[q]++;
-					work_done++;
-					avail--;
-					if (bp && bp < ZX_NUM_BUFFERS &&
-					    zx_bmu_free_bp(adapter, bp))
-						adapter->bmu_free_fail++;
-					continue;
-				}
-
-				for (scan = 1; scan < ZX_NUM_RX_DESC; scan++) {
-					__le32 *d2;
-					u16 bp2, len2;
-
-					idx2 = (idx + scan) % ZX_NUM_RX_DESC;
-					d2 = adapter->rx_ring + q * ZX_RX_QUEUE_STRIDE +
-					     idx2 * ZX_DESC_SIZE;
-					dma_rmb();
-					bp2 = (((u8 *)d2)[7] >> 1) |
-					      ((u16)((u8 *)d2)[8] << 7);
-					len2 = (le32_to_cpu(d2[3]) >> 2) & 0x3fff;
-					if (bp2 < ZX_NUM_BUFFERS &&
-					    len2 >= ETH_HLEN && len2 <= 1536) {
-						found = 1;
-						break;
-					}
-				}
-				if (!found)
-					break;
-				adapter->rx_cur_idx[q] = idx2;
-				adapter->rx_resync_cnt++;
-				continue;
-			}
-			adapter->rx_synced[q] = true;
-
-			if (bp == 0) {
-				adapter->rx_nobuf_cnt++;
-				zx_rx_consume(desc, rel);
-				adapter->rx_cur_idx[q]++;
-				work_done++;
-				avail--;
-				continue;
-			}
-
-			dma_sync_single_for_cpu(adapter->dev,
-						adapter->buf_pool_dma + ((u32)bp * ZX_BUF_SIZE) + 16,
-						len, DMA_FROM_DEVICE);
-
-			/* Aliasing detector: frames from one of our own addresses */
-			if (len >= ETH_HLEN) {
-				u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
-
-				if (zx_is_own_addr(adapter, d + ETH_ALEN)) {
-					adapter->rx_alias_cnt++;
-					zx_rx_consume(desc, rel);
-					adapter->rx_cur_idx[q]++;
-					work_done++;
-					avail--;
-					/*
-					 * A frame of our own that the switch
-					 * sent back still has an RX buffer of
-					 * its own: return it, or every such
-					 * frame leaks one BMU buffer.
-					 */
-					if (zx_bmu_free_bp(adapter, bp))
-						adapter->bmu_free_fail++;
-					continue;
-				}
-			}
-
-			/* Deliver to the netdev of the ingress port */
-			if (port < ZX_NUM_PORTS) {
-				dest_dev = adapter->ports[port];
-				if (len >= ETH_HLEN &&
-				    (READ_ONCE(adapter->sw_members) & BIT(ZX_BRPORT(port)))) {
-					u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
-
-					zx_idm_learn_lan_mac(adapter, d + ETH_ALEN);
-				}
-			} else if (port == 5 || port == 6) {
-				u8 *d = adapter->buffer_pool + bp * ZX_BUF_SIZE + 16;
-
-				dest_dev = zx_idm_resolve_cpu_dev(adapter, port - 5, d);
-				if (dest_dev)
-					adapter->idm_cpu_fallback++;
-			} else {
-				dest_dev = NULL;
-			}
-
-			skb = napi_alloc_skb(&adapter->napi, len);
-			if (skb && dest_dev && (dest_dev->flags & IFF_UP)) {
-				dma_rmb();
-				memcpy(skb_put(skb, len), adapter->buffer_pool +
-				       bp * ZX_BUF_SIZE + 16, len);
-				skb->dev = dest_dev;
-				skb->protocol = eth_type_trans(skb, dest_dev);
-				napi_gro_receive(&adapter->napi, skb);
-				dev_dstats_rx_add(dest_dev, len);
-			} else {
-				if (skb)
-					dev_kfree_skb_any(skb);
-				if (dest_dev)
-					dev_dstats_rx_dropped(dest_dev);
-			}
-
-			zx_rx_consume(desc, rel);
-			adapter->rx_cur_idx[q]++;
-			work_done++;
-			avail--;
-			if (zx_bmu_free_bp(adapter, bp))
-				adapter->bmu_free_fail++;
-		}
-		if (rel[0] || rel[1])
-			dma_wmb();
-		if (rel[0] && zx_rx_release(adapter, q, 0, rel[0]))
-			adapter->rx_rel_fail++;
-		if (rel[1] && zx_rx_release(adapter, q, 1, rel[1]))
-			adapter->rx_rel_fail++;
+		if (unlikely(avail_hi))
+			work_done += zx_eth_rx_ring(adapter, 1, q, avail_hi,
+						    budget - work_done);
+		if (avail_lo && work_done < budget)
+			work_done += zx_eth_rx_ring(adapter, 0, q, avail_lo,
+						    budget - work_done);
 	}
 	return work_done;
 }
@@ -1450,10 +1636,13 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		seq_printf(s, "%06x=%08x\n", regs[i],
 			   readl(adapter->base + regs[i]));
 
-	for (i = 0; i < ZX_RX_QUEUES; i++)
-		seq_printf(s, "rxq%d count=%u consumed=%u\n", i,
-			   readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(i)) & 0xffff,
-			   READ_ONCE(adapter->rx_cur_idx[i]));
+	for (i = 0; i < ZX_RX_QUEUES; i++) {
+		u32 cnt = readl(adapter->base + ZX_DMA_RX_QUEUE_CNT(i));
+
+		seq_printf(s, "rxq%d lo=%u/%u hi=%u/%u\n", i,
+			   cnt & 0xffff, READ_ONCE(adapter->rx_cur_idx[0][i]),
+			   cnt >> 16, READ_ONCE(adapter->rx_cur_idx[1][i]));
+	}
 	rtnl_unlock();
 
 	return 0;
@@ -1562,6 +1751,8 @@ static int zx_eth_probe(struct platform_device *pdev)
 	adapter->tab1_dma = adapter->ring_arena_dma + (ZX_TAB1_OFFSET - ZX_TAB0_OFFSET);
 	adapter->rx_ring = adapter->ring_arena + (ZX_RX_OFFSET - ZX_TAB0_OFFSET);
 	adapter->rx_ring_dma = adapter->ring_arena_dma + (ZX_RX_OFFSET - ZX_TAB0_OFFSET);
+	adapter->pon_tx_ring = adapter->ring_arena + (ZX_AREA50_OFFSET - ZX_TAB0_OFFSET);
+	adapter->pon_tx_ring_dma = adapter->ring_arena_dma + (ZX_AREA50_OFFSET - ZX_TAB0_OFFSET);
 	adapter->tx_ring = adapter->ring_arena + (ZX_TX_OFFSET - ZX_TAB0_OFFSET);
 	adapter->tx_ring_dma = adapter->ring_arena_dma + (ZX_TX_OFFSET - ZX_TAB0_OFFSET);
 
@@ -1698,6 +1889,7 @@ static int zx_eth_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, adapter);
+	WRITE_ONCE(zx_pon_adapter, adapter);
 
 	zx_sw_init(adapter);
 	zx_idm_init(adapter);

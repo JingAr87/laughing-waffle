@@ -111,6 +111,39 @@ do_status() {
 	uci_ch=$(uci -q get wireless.radio1.channel || echo "")
 	uci_ht=$(uci -q get wireless.radio1.htmode || echo "")
 
+	# Opt-in GPON Optics (BoB) & MAC status (F6600P only)
+	local gpon_sup=0 gpon_en=0 gpon_ddm="" gpon_mac_loaded=0
+	local gpon_state="" gpon_sn="" gpon_onuid="" gpon_serdes="" gpon_rx_ploam="0" gpon_tx_ploam="0"
+	local gpon_cfg_sn="auto" gpon_cfg_pwd="" gpon_cfg_tx_dis="1" gpon_cfg_led="1"
+	local gpon_omcc="0" gpon_tcont="0" gpon_gem="0"
+	if [ -x /usr/sbin/f6600p-bob ]; then
+		gpon_sup=1
+		gpon_en=$(uci -q get gpon.global.enabled || echo 0)
+		gpon_cfg_sn=$(uci -q get gpon.global.gpon_sn || echo "auto")
+		gpon_cfg_pwd=$(uci -q get gpon.global.ploam_pwd || echo "")
+		gpon_cfg_tx_dis=$(uci -q get gpon.global.tx_disable || echo "1")
+		gpon_cfg_led=$(uci -q get gpon.global.led_control || echo "1")
+		if [ "$gpon_en" = "1" ] && [ -c /dev/i2c-0 ]; then
+			gpon_ddm=$(/usr/sbin/f6600p-bob ddm --json 2>/dev/null)
+		fi
+		local pdir
+		for pdir in /sys/devices/platform/soc/920c0000.pon /sys/devices/platform/920c0000.pon /sys/devices/platform/soc/92000000.pon; do
+			if [ -r "$pdir/state" ]; then
+				gpon_mac_loaded=1
+				read -r gpon_state < "$pdir/state" 2>/dev/null
+				read -r gpon_sn < "$pdir/serial" 2>/dev/null
+				read -r gpon_onuid < "$pdir/onu_id" 2>/dev/null
+				read -r gpon_omcc < "$pdir/omcc_port" 2>/dev/null
+				read -r gpon_tcont < "$pdir/tcont" 2>/dev/null
+				read -r gpon_gem < "$pdir/gem_port" 2>/dev/null
+				read -r gpon_serdes < "$pdir/serdes_ready" 2>/dev/null
+				read -r gpon_rx_ploam < "$pdir/rx_ploam_cnt" 2>/dev/null
+				read -r gpon_tx_ploam < "$pdir/tx_ploam_cnt" 2>/dev/null
+				break
+			fi
+		done
+	fi
+
 	json_init
 	json_add_string "board" "$board"
 	json_add_int "uptime" "$up"
@@ -174,6 +207,26 @@ do_status() {
 	json_add_string "band" "$uci_band"
 	json_add_string "channel" "$uci_ch"
 	json_add_string "htmode" "$uci_ht"
+	json_close_object
+
+	json_add_object "gpon"
+	json_add_boolean "supported" "$gpon_sup"
+	json_add_boolean "enabled" "$gpon_en"
+	json_add_string "ddm_json" "$gpon_ddm"
+	json_add_boolean "mac_loaded" "$gpon_mac_loaded"
+	json_add_string "mac_state" "$gpon_state"
+	json_add_string "serial" "$gpon_sn"
+	json_add_string "onu_id" "$gpon_onuid"
+	json_add_string "omcc_port" "$gpon_omcc"
+	json_add_string "tcont" "$gpon_tcont"
+	json_add_string "gem_port" "$gpon_gem"
+	json_add_string "serdes_ready" "$gpon_serdes"
+	json_add_string "rx_ploam_cnt" "$gpon_rx_ploam"
+	json_add_string "tx_ploam_cnt" "$gpon_tx_ploam"
+	json_add_string "cfg_sn" "$gpon_cfg_sn"
+	json_add_string "cfg_pwd" "$gpon_cfg_pwd"
+	json_add_int "cfg_tx_disable" "${gpon_cfg_tx_dis:-1}"
+	json_add_int "cfg_led_control" "${gpon_cfg_led:-1}"
 	json_close_object
 
 	json_dump
@@ -399,9 +452,59 @@ do_set_cpu_oc() {
 	json_dump
 }
 
+do_set_gpon() {
+	read -r input
+	json_load "$input"
+	json_get_var enabled enabled
+	json_get_var tx_disable tx_disable
+	json_get_var gpon_sn gpon_sn
+	json_get_var ploam_pwd ploam_pwd
+	json_get_var led_control led_control
+
+	if [ ! -x /usr/sbin/f6600p-bob ] || [ ! -x /etc/init.d/gpon ]; then
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "GPON optics support is not installed on this device"
+		json_dump
+		return
+	fi
+
+	uci set gpon.global='gpon'
+	[ -n "$gpon_sn" ] && uci set gpon.global.gpon_sn="$gpon_sn"
+	if json_is_a ploam_pwd string; then
+		uci set gpon.global.ploam_pwd="$ploam_pwd"
+	fi
+	[ -n "$tx_disable" ] && uci set gpon.global.tx_disable="$tx_disable"
+	[ -n "$led_control" ] && uci set gpon.global.led_control="$led_control"
+
+	if [ "$enabled" = "1" ] || [ "$enabled" = "true" ]; then
+		uci set gpon.global.enabled='1'
+		uci commit gpon
+		/etc/init.d/gpon restart >/dev/null 2>&1
+		local cur_tx
+		cur_tx=$(uci -q get gpon.global.tx_disable || echo 1)
+		json_init
+		json_add_boolean "ok" 1
+		if [ "$cur_tx" = "0" ]; then
+			json_add_string "message" "GPON settings applied (TX laser ON, ranging started)"
+		else
+			json_add_string "message" "GPON optics enabled (BoB loaded, TX laser forced OFF)"
+		fi
+		json_dump
+	else
+		/etc/init.d/gpon stop >/dev/null 2>&1
+		uci set gpon.global.enabled='0'
+		uci commit gpon
+		json_init
+		json_add_boolean "ok" 1
+		json_add_string "message" "GPON optics disabled (modules unloaded, TX laser OFF)"
+		json_dump
+	fi
+}
+
 case "$1" in
 	list)
-		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" }, "set_cpu_oc": { "mhz": 1000, "apply_on_boot": 0 } }'
+		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" }, "set_cpu_oc": { "mhz": 1000, "apply_on_boot": 0 }, "set_gpon": { "enabled": 0, "tx_disable": 1, "gpon_sn": "string", "ploam_pwd": "string", "led_control": 1 } }'
 		;;
 	call)
 		case "$2" in
@@ -410,6 +513,7 @@ case "$1" in
 			switch_band) do_switch_band ;;
 			switch_fwslot) do_switch_fwslot ;;
 			set_cpu_oc) do_set_cpu_oc ;;
+			set_gpon) do_set_gpon ;;
 		esac
 		;;
 esac
