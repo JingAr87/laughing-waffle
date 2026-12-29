@@ -1,33 +1,41 @@
-# OpenWrt for D-Link DIR-X1860Z & DIR-X3060Z (ZTE/Sanechips ZX279128R)
+# OpenWrt for ZTE/Sanechips ZX279128R/S (DIR-X1860Z, DIR-X3060Z & Shared F6600P Stack)
 
-OpenWrt (`Linux 6.18.55`, `sanechips` target) board port, device trees, native `sysupgrade` handler, and `0x1E0` firmware container packer for the TM / Unifi Malaysia **D-Link DIR-X1860Z (HW V1.0, AX1800)** and **D-Link DIR-X3060Z (HW V1.0, AX3000)** Wi-Fi 6 routers.
+OpenWrt (`Linux 6.18.55`, `sanechips` target) board port, hardware offload engines (**PPE / IDM / Mini-WED**), LuCI hardware monitor, opt-in GPON MAC/I2C drivers, device trees, and `0x1E0` firmware container packer for the TM / Unifi Malaysia **D-Link DIR-X1860Z (HW V1.0, AX1800)** and **D-Link DIR-X3060Z (HW V1.0, AX3000)** — and the shared SoC driver/kernel base used by the **ZTE ZXHN F6600P (HW V9.1.41)** overlay in [`JingAr87/fantastic-goggles`](https://github.com/JingAr87/fantastic-goggles).
 
-> **Status:** **DIR-X1860Z** is **live-verified** on hardware (Stock Web UI flash → dual-band Wi-Fi 6, Gigabit WAN/LAN with hardware NAT flow offload, factory MACs, LEDs, buttons, Stock Slot 0 rollback, and 1-click LuCI `sysupgrade` with config preservation). **DIR-X3060Z** images are compiled and pre-flight verified (awaiting live hardware verification).
+> **How the two repos fit together:** `laughing-waffle` holds the D-Link `DIR-X1860Z` / `DIR-X3060Z` board files **plus** the shared `ZX279128R/S` drivers, `mt76` Mini-WED patches, and LuCI `zxic_hw` UI. [`fantastic-goggles`](https://github.com/JingAr87/fantastic-goggles) layers the ZTE F6600P-only DTS, `0x168` packer, GPON userspace (`f6600p-bob`, `f6600p-omcid`), and hardware photos on top.
+
+> **Status (`v2.7.1`):**
+> - **ZTE ZXHN F6600P** (via [`fantastic-goggles`](https://github.com/JingAr87/fantastic-goggles)): **Live-verified on `v2.7.1`** (`919–942 Mbps` 1-port / `1.12–1.15 Gbps` 2-port Wi-Fi DL, `748–757 Mbps` UL via Mini-WED, IPv6 HW offload, WireGuard, live `1000–1500 MHz` CPU OC, USB 3.0, and opt-in **GPON + VLAN + PPPoE HW PPE offload** at `~867–884 Mbps DL / ~769–811 Mbps UL`).
+> - **D-Link DIR-X1860Z:** **Live-verified** on `v2.0.1` (Stock Web UI flash → Wi-Fi 6, Gigabit WAN/LAN, HW PPE/IDM offload at `480 Mbps` DL, factory MACs, LEDs/buttons, Stock Slot 0 rollback, and 1-click LuCI `sysupgrade`). *Releases `v2.2.0`–`v2.7.1` have not yet been re-tested on live DIR-X1860Z hardware.*
+> - **D-Link DIR-X3060Z:** Images compiled and pre-flight verified (awaiting live hardware verification).
 
 ---
 
 ## Hardware Support Matrix
 
-| Feature | D-Link DIR-X1860Z (HW V1.0) | D-Link DIR-X3060Z (HW V1.0) |
-|---|---|---|
-| **SoC / RAM / Flash** | ZX279128R (2× Cortex-A9 @ 1 GHz, soft-float) / 256 MiB / 128 MiB SPI-NAND | Same |
-| **Wi-Fi 6 Radio** | MediaTek `MT7905DAN` + `MT7975DN` (AX1800, 2×2 HE40 + HE80) | MediaTek `MT7916AN` + `MT7976DN/DM` (AX3000) |
-| **Ethernet** | 1× GbE WAN + 3× GbE LAN (MDIO `0xa..0xd`, HW NAT flow offload) | Same |
-| **Bootloader** | U-Boot `CTCRV1.0.7` (non-secure, `0x1E0` CRC32 container) | U-Boot `CTCRV1.0.0` (non-secure, `0x1E0` CRC32 container) |
-| **OpenWrt Flash Slot** | **Slot 1** (`0x00700000` + `0x03800000`, Stock Slot 0 preserved!) | **Slot 0** (`0x00200000` + `0x00c00000`, Stock Slot 1 preserved!) |
-| **Writable Overlay** | ~24.9 MiB JFFS2 (`rootfs_data`) | ~24.9 MiB JFFS2 (`rootfs_data`) |
-| **LuCI `sysupgrade`** | Supported & verified (preserves settings) | Supported |
-| **SoC & Wi-Fi Thermal** | Live SoC temp (`/sys/class/thermal/thermal_zone0/temp`, `temp@94100034`) + `MT7905DAN` `hwmon` | Live SoC temp (`temp@94100034`) + `MT7916AN` `hwmon` |
-| **LEDs & Buttons** | Power, Internet, Wi-Fi, LAN1–3, WAN + Reset & WPS verified | Mapped from `vmlinux.bin` + `bspdriver.ko` |
+| Feature | D-Link DIR-X1860Z (HW V1.0) | D-Link DIR-X3060Z (HW V1.0) | ZTE ZXHN F6600P (HW V9.1.41, via [`fantastic-goggles`](https://github.com/JingAr87/fantastic-goggles)) |
+|---|---|---|---|
+| **SoC / RAM / Flash** | ZX279128R (2× Cortex-A9 @ 1 GHz, soft-float) / 256 MiB / 128 MiB SPI-NAND | Same | ZX279128S / 256 MiB / 128 MiB SPI-NAND (`FORESEE F35SQB001G`) |
+| **Wi-Fi 6 Radio** | `MT7905DAN` + `MT7975DN` (AX1800, 2×2 HE40 + HE80) | `MT7916AN` + `MT7976DN/DM` (AX3000) | `MT7916AN` (AX3000, HE40 + HE160, dual-PCIe `hif2` Gen 2, experimental 6 GHz) |
+| **Ethernet** | 1× GbE WAN + 3× GbE LAN (MDIO `0xa..0xd`, HW PPE) | Same | 4× GbE (`LAN1` = WAN, `LAN2..4` = LAN, MDIO `0xa..0xd`, HW PPE) |
+| **GPON** | N/A | N/A | **Opt-in** (`enabled=0`, `tx_disable=1` by default) — native MAC/I2C/OMCI + HW VLAN/PPPoE PPE |
+| **USB** | N/A | N/A | USB 2.0 + USB 3.0 (`dwc3-generic-plat`, `xhci-hcd`, `usb-net`) |
+| **Bootloader** | U-Boot `CTCRV1.0.7` (`0x1E0` CRC32 container) | U-Boot `CTCRV1.0.0` (`0x1E0` CRC32 container) | `U-Boot V9.1.10P10N9` (Non-Secure, `0x168` CRC32 container) |
+| **OpenWrt Flash Slot** | **Slot 1** (`0x00700000` + `0x03800000`, Stock Slot 0 preserved) | **Slot 0** (`0x00200000` + `0x00c00000`, Stock Slot 1 preserved) | **Slot 0** (`kernel1` @ `0x01a00000`, Stock Slot 1 preserved) |
+| **Writable Overlay** | ~24.9 MiB JFFS2 (`rootfs_data`) | ~24.9 MiB JFFS2 (`rootfs_data`) | ~18.9 MiB JFFS2 (`rootfs_data`) |
+| **LuCI `sysupgrade`** | Supported & verified (preserves settings) | Supported | Supported (see config-backup note in F6600P README) |
+| **Thermal / Controls** | SoC (`temp@94100034`) + `hwmon` + LuCI `zxic_hw` | SoC + `hwmon` + LuCI `zxic_hw` | SoC + `hwmon` + LuCI `zxic_hw` (incl. CPU OC, 6 GHz & GPON/OMCI controls) |
 
 ---
 
 ## Flashing Guide (DIR-X1860Z)
 
 > **Warning:** Flashing third-party firmware carries inherent risk. Make sure you verify your hardware version (`DIR-X1860Z` HW `V1.0`) and ideally back up your flash first. On the `DIR-X1860Z`, upgrading from Stock Slot 0 writes OpenWrt into **Slot 1** and leaves **U-Boot (`mtd0`)** and **Stock Slot 0** untouched.
+>
+> For **ZTE ZXHN F6600P** installation instructions, see [`JingAr87/fantastic-goggles`](https://github.com/JingAr87/fantastic-goggles#flashing-guide).
 
 ### 1. First-Time Install (from Stock Web UI)
-1. Download `openwrt-sanechips-generic-dlink_dir-x1860z-squashfs-factory.bin` and verify its SHA256 against `SHA256SUMS.txt`.
+1. Download `openwrt-sanechips-generic-dlink_dir-x1860z-squashfs-factory.bin` from [Releases](../../releases) and verify its SHA256 against `SHA256SUMS.txt`.
 2. Log in to the stock router Web UI (`Management & Diagnosis → System Management → Software Upgrade`).
 3. Upload `*-squashfs-factory.bin` and click **Upgrade**. Wait for the router to flash and reboot (~60–90 seconds; if it stalls on the first warm reboot after stock flash, power-cycle once).
 4. Connect via Ethernet (`LAN1`–`LAN3`) or open Wi-Fi (`OpenWrt-ZXIC` / `OpenWrt-ZXIC-5G`, which come up ~60 s after boot via deferred radio bind) and open **`http://192.168.1.1/`** (`root`, no password initially).
@@ -47,25 +55,41 @@ mtd erase others && reboot   # Restore factory Slot 0 selector and boot Stock
 
 ---
 
-## Known Notes
+## Key Features & Technical Notes (`v1.0` → `v2.7.1`)
+
+- **Mini-WED Zero-skb DL & UL Wi-Fi Offload (`v2.0.1`–`v2.4`):**
+  - Builds on the **`v2.0.1` IDM/NPP + PPE** fastpath (`zx279128s-idm.c`, `0x921c8000`, `GIC_SPI 38`, `480 Mbps` DL on `DIR-X1860Z` `MT7905DAN` HE80) with stock TM RED shared-buffer init (`0` drops), pre-`napi_build_skb` HW-decrypted 802.3 UL intercept (`007-mt76-zxic-mini-wed-ul.patch`), raw page recycling directly back to `mt76`'s `page_pool`, and optional L2 Wi-Fi ↔ LAN UL Mini-WED (`idm_l2_ul_enable`).
+  - Dual-PCIe `hif2` with `MPS=256B` / `MRRS=4096B` and post-FW PCIe Gen 2 upgrade.
+  - Verified live on F6600P (open & WPA3-SAE): **`919–942 Mbps`** 1-port DL, **`1.12–1.15 Gbps`** 2-port DL (~51% CPU), **`748–757 Mbps`** UL (`931 Mbps` peak, ~52% idle), **`664 Mbps`** HE80 UL, `0` drops / `0` leaks across 5.2M+ packets.
+- **IPv6 Hardware Offload & WireGuard (`v2.5.0`):** Full IPv6 PPE + Mini-WED offload alongside WireGuard + ARM scalar crypto.
+- **Live Zero-Drift CPU Overclocking:** Mutable `pll_a9` clock ops (`clk-zx279128s.c`, `500–1550 MHz` in 25 MHz steps via `lsp_500m` bypass) + `/sys/kernel/zx_cpu_mhz`, paired with `CONFIG_ARM_GT_INITIAL_PRESCALER_VAL=40` (`0%` timer drift; `1000–1500 MHz` presets + optional 15 s delayed boot apply in LuCI).
+- **LuCI ZXIC Hardware Monitor (`Status → ZXIC Hardware`):** Live SoC & Wi-Fi temperatures + history chart, CPU load & IRQ distribution, IDM/PPE/Mini-WED offload counters, CPU OC controls, dual-slot firmware switcher, **experimental 5 GHz ↔ 6 GHz Wi-Fi 6E band switcher** (`MT7916AN` + `MT7976DN` only; UCI-managed 2.4G/5G/6G LEDs), and F6600P-only GPON/OMCI controls (hidden automatically on D-Link targets).
+- **Opt-In Native GPON & Bidirectional PPPoE PPE Offload (`v2.6.0`–`v2.7.1`):**
+  - Strictly opt-in (`gpon.global.enabled=0`, `tx_disable=1` by default; modules not autoloaded; zero overhead on D-Link targets).
+  - Native `zx279128s-gpon` MAC, `i2c-zx279127` I2C, and TM DMA Ring 0 PON TX (`v2.6.0`).
+  - Bidirectional `pon0` PPE offload for plain IPoE, 802.1Q VLAN, PPPoE, and **VLAN + PPPoE** (`v2.7.0`, IPv4 NAT + IPv6 routing): **`867–884 Mbps` DL / `769–811 Mbps` UL** (~99.8% HW offloaded).
+  - Configurable OMCI identity & mode in `zxic_hw` (`v2.7.1`: `sfu` `ME 11` / `hgu` `ME 329 VEIP`, `ME 256` HW version, `ME 257` Equipment ID, `ME 7` SW Image versions, optional `OMCI_REBOOT`).
 - **Deferred Wi-Fi Startup (~60 s):** `mt7915e` is bound outside early boot (`S95`) so SSH/LuCI always come up first. On `MT7905DAN`, `e2631-wifi-on` automatically runs a one-shot L0 full recovery (`sys_recovery=7`) to wake WFDMA0 RX on both bands, and `11-mt76-caldata` patches EEPROM byte `0x190` (`0xd2 → 0x92`) + 5 GHz MAC from `/tagparam/paramtag` on the fly.
-- **Hardware Acceleration & v2.0.1 IDM/NPP + PPE Wi-Fi Offload:** Wired WAN ↔ LAN NAT (~900+ Mbps) and **WAN ↔ Wi-Fi** forwarding both run through the ZX279128R hardware switch (`sbrg`) and Packet Processor (`PPE`). On **v2.0.1**, the SoC's Integrated DMA engine (`zx279128s-idm.c`, `0x921c8000`, `GIC_SPI 38`) exposes `phy0-ap*`/`phy1-ap*` as virtual hardware switch ports (`bp=6,7`) with Linux 6.18 `page_pool` zero-copy recycling and a minimal pre-GRO hook in `mt76_rx_complete()` (`004-mt76-rx-fastpath-hook.patch`) — completely bypassing GMAC/BMU/`memcpy`/bridge/NAT and pushing 5 GHz 80 MHz 2×2 download to **480 Mbps** (+56–75% over `v1.1.1`, +140% over `v1.0`) with **100% hardware PPE WAN ↔ Wi-Fi IPv4 NAT** (`ppe_add_skip=0`, `0` drops, `0` resets). `v2.0.1` fixes an SMP `TX_DONE_CNT` reclaim race, fixes an `skb->protocol` MAC-header order bug in `zx_idm_poll()`, restores stock `0x380028`/`0x3a0028` (`wifi_mac_len=1600`) init, and keeps L2 LAN ↔ Wi-Fi UL on the stall-free bridge/GMAC path.
-- **Ethernet Stability & 100 Mbps WAN Silicon Fix (v1.1.1):** Restores stock `SMCT` buffer watermarks (`0x1d0000..0x1d0010`), `UOPC` MAC empty-resume enable (`0x1d8000` bit 3, `uopc_set_mac_ept_resume_ena`), `NPP`/`TM` init registers, and per-port MAC reset + `SOPC` mode switch on link-up in `port/files/drivers/net/ethernet/zte/zx279128s-main.c`. Without these after `ZX_GLB_RESET`, 100 Mbps egress backpressure permanently wedges the shared DMA engine; verified across **467 MB** of back-to-back 8-stream 100 Mbps WAN blasts + idle (`341,242 / 341,242` packets, `0` stalls, `0` resets). Also includes clean 32-bit TX descriptor writes, a `!priv->link_up` TX drop guard, and a 1-second DMA stall recovery watchdog (`zx_eth_reset_work`).
-- **On-Die SoC Thermal Sensor (v1.1):** `port/files/drivers/thermal/zx279128s_thermal.c` drives the `ZX279128R/S` thermal sensor (`temp@94100034`), exposing live SoC temperature at `/sys/class/thermal/thermal_zone0/temp` alongside `mt7915_phy0`/`phy1` in `/sys/class/hwmon/`.
-- **U-Boot `do_mcupg` Early-Boot DMA Fix:** Stock D-Link U-Boot runs `do_mcupg` on every boot and jumps to Linux without halting Ethernet switch/BMU/DMA (`buf=0x41000000`). Both `port/patches-6.18/901-arm-compressed-zx279128s-quiesce-eth.patch` (inside `decompress_kernel()`, before `zImage` decompresses) and `port/files/arch/arm/mach-zte/zx279128s.c` (`.reserve` safety backup) quiesce all 5 MACs, DMA, BMU, PP, and hold `ZX_GLB_RESET = 0` until `zx279128s-eth` probes (verified **12/12 consecutive warm + cold boots** with WAN + LAN connected).
-- **ZTE `earlycon` Support:** `port/patches-6.18/900-amba-pl011-zte-earlycon.patch` enables live UART console output from `[ 0.000000]` using ZTE's `ZX_UART011_DR` / `ZX_UART011_FR` registers.
+- **Ethernet Stability & 100 Mbps WAN Silicon Fix (`v1.1.1`):** Restores stock `SMCT` buffer watermarks (`ZX279128R`: `11/220/200`; `ZX279128S`: `11/11/128`), `UOPC` MAC empty-resume enable (`0x1d8000` bit 3), `NPP`/`TM` init registers, and per-port MAC reset + `SOPC` mode switch on link-up (gated to `zte,zx279128r` where needed), plus a 1-second DMA stall recovery watchdog (`zx_eth_reset_work`).
+- **On-Die SoC Thermal Sensor (`v1.1`):** `port/files/drivers/thermal/zx279128s_thermal.c` drives `temp@94100034`, exposing live SoC temperature at `/sys/class/thermal/thermal_zone0/temp` alongside `mt7915_phy0`/`phy1` in `/sys/class/hwmon/`.
+- **U-Boot `do_mcupg` Early-Boot DMA Fix & ZTE `earlycon`:** `901-arm-compressed-zx279128s-quiesce-eth.patch` (plus `.reserve` backup in `zx279128s.c`) quiesces switch/MAC/DMA/BMU/PP before `zImage` decompresses; `900-amba-pl011-zte-earlycon.patch` enables live `[ 0.000000]` UART logs.
 
 ---
 
 ## Repository Structure
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Milestone tracker and release status.
+- [`docs/FUTURE_IDM_OPTIMIZATIONS.md`](docs/FUTURE_IDM_OPTIMIZATIONS.md) — Notes & ideas for further IDM / Mini-WED tuning.
 - [`docs/PROJECT_FINDINGS_X1860Z.md`](docs/PROJECT_FINDINGS_X1860Z.md) — D-Link `DIR-X1860Z` hardware architecture, live OpenWrt bring-up, MT7905DAN fixes, and LED/GPIO mapping.
 - [`docs/PROJECT_FINDINGS.md`](docs/PROJECT_FINDINGS.md) — D-Link `DIR-X3060Z` hardware architecture, SPI-NAND partition table, and bootloader analysis.
 - [`docs/NEW_BOARD_CHECKLIST.md`](docs/NEW_BOARD_CHECKLIST.md) — Reusable feasibility & porting checklist for other `ZX279128S`/`ZX279128R` boards.
 - [`port/`](port/) — OpenWrt target overlay and build tooling:
   - [`port/dts/`](port/dts/) — OpenWrt Device Trees for `DIR-X1860Z` and `DIR-X3060Z`.
+  - [`port/files/`](port/files/) — SoC Ethernet/PPE/IDM/GPON/I2C/thermal/clock drivers (`zx279128s-*`, `i2c-zx279127`, `clk-zx279128s`).
+  - [`port/patches-6.18/`](port/patches-6.18/) — Kernel patches (`earlycon`, `do_mcupg` quiesce, etc.).
+  - [`port/patches-mt76/`](port/patches-mt76/) — `mt76` Mini-WED DL/UL fastpath hooks (`004`–`007`).
   - [`port/pack_x3060z.py`](port/pack_x3060z.py) — Standalone `0x1E0` firmware header packer & verifier (`480/480` byte-exact self-test across all 4 slots).
-  - [`port/base-files/`](port/base-files/) — Calibration loader (`11-mt76-caldata`), deferred Wi-Fi binder (`e2631-wifi-on`), factory MAC loader (`02_network`), LED triggers (`01_leds`), native `sysupgrade` (`lib/upgrade/platform.sh`), and slot switcher (`x3060z-fwslot`).
+  - [`port/modules.mk`](port/modules.mk) — Kernel module definitions (incl. opt-in GPON & I2C kmods).
+  - [`port/base-files/`](port/base-files/) — Calibration loader (`11-mt76-caldata`), deferred Wi-Fi binder (`e2631-wifi-on`), factory MAC loader (`02_network`), LED triggers (`01_leds`), LuCI `zxic_hw` monitor (`rpcd` + view), native `sysupgrade` (`lib/upgrade/platform.sh`), and slot switcher (`x3060z-fwslot`).
   - [`port/BUILD_GUIDE.md`](port/BUILD_GUIDE.md) — Linux/WSL2 build, UART TFTP RAM-boot, and flashing guide.
 
 ---
