@@ -40,7 +40,8 @@ var callSetCpuOc = rpc.declare({
 var callSetGpon = rpc.declare({
 	object: 'zxic_hw',
 	method: 'set_gpon',
-	params: [ 'enabled', 'tx_disable', 'gpon_sn', 'ploam_pwd', 'led_control' ],
+	params: [ 'enabled', 'tx_disable', 'gpon_sn', 'ploam_pwd', 'led_control',
+		  'omci_mode', 'omci_hw_ver', 'omci_equip_id', 'omci_sw_ver0', 'omci_sw_ver1', 'omci_reboot' ],
 	expect: {}
 });
 
@@ -453,27 +454,54 @@ return view.extend({
 				// Populate static settings form once so live polling never clobbers user typing
 				if (gponCfg && !gponCfg.dataset.init) {
 					gponCfg.dataset.init = '1';
-					var snIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-sn', 'class': 'cbi-input-text', 'style': 'width:170px;', 'value': g.cfg_sn || 'auto', 'placeholder': 'auto or ZTEGxxxxxxxx' });
-					var pwdIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-pwd', 'class': 'cbi-input-text', 'style': 'width:190px;', 'value': g.cfg_pwd || '', 'placeholder': 'ASCII (<=10) or hex' });
+					var snIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-sn', 'class': 'cbi-input-text', 'style': 'width:160px;', 'value': g.cfg_sn || 'auto', 'placeholder': 'auto or ZTEGxxxxxxxx' });
+					var pwdIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-pwd', 'class': 'cbi-input-text', 'style': 'width:170px;', 'value': g.cfg_pwd || '', 'placeholder': 'ASCII (<=10) or hex' });
 					var txChk = E('input', { 'type': 'checkbox', 'id': 'zxic-gpon-tx', 'checked': (g.cfg_tx_disable === 0) ? 'checked' : null });
 					var ledChk = E('input', { 'type': 'checkbox', 'id': 'zxic-gpon-led', 'checked': (g.cfg_led_control !== 0) ? 'checked' : null });
-					gponCfg.appendChild(E('div', { 'style': 'margin-bottom:10px;padding:10px 12px;border:1px solid #ddd;border-radius:4px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;' }, [
-						E('label', { 'style': 'font-weight:600;' }, ['Serial: ', snIn]),
-						E('label', { 'style': 'font-weight:600;' }, ['PLOAM Password: ', pwdIn]),
-						E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [txChk, 'TX Laser ON']),
-						E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [ledChk, 'PON/LOS LEDs']),
-						E('button', {
-							'class': 'btn cbi-button cbi-button-apply',
-							'click': function() {
-								var sn = (document.getElementById('zxic-gpon-sn').value || 'auto').trim();
-								var pwd = document.getElementById('zxic-gpon-pwd').value || '';
-								var txDis = document.getElementById('zxic-gpon-tx').checked ? 0 : 1;
-								var ledEn = document.getElementById('zxic-gpon-led').checked ? 1 : 0;
-								callSetGpon(1, txDis, sn, pwd, ledEn).then(function(res) {
-									ui.addNotification(null, E('p', res.message || res.error || 'Saved'), res.ok ? 'info' : 'danger');
-								});
-							}
-						}, 'Save & Apply GPON')
+
+					var modeSel = E('select', { 'id': 'zxic-gpon-omci-mode', 'class': 'cbi-input-select', 'style': 'width:210px;' }, [
+						E('option', { 'value': 'sfu', 'selected': (g.cfg_omci_mode !== 'hgu') ? 'selected' : null }, 'SFU / Bridge (ME 11 PPTP ETH)'),
+						E('option', { 'value': 'hgu', 'selected': (g.cfg_omci_mode === 'hgu') ? 'selected' : null }, 'HGU / Router (ME 329 VEIP)')
+					]);
+					var hwIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-omci-hw', 'class': 'cbi-input-text', 'maxlength': '14', 'style': 'width:130px;', 'value': g.cfg_omci_hw_ver || 'V9.1.10', 'placeholder': 'V9.1.10' });
+					var eqIn = E('input', { 'type': 'text', 'id': 'zxic-gpon-omci-eq', 'class': 'cbi-input-text', 'maxlength': '20', 'style': 'width:140px;', 'value': g.cfg_omci_equip_id || 'F6600P', 'placeholder': 'F6600P / HG8240H' });
+					var sw0In = E('input', { 'type': 'text', 'id': 'zxic-gpon-omci-sw0', 'class': 'cbi-input-text', 'maxlength': '14', 'style': 'width:130px;', 'value': g.cfg_omci_sw_ver0 || 'V9.1.10', 'placeholder': 'V9.1.10' });
+					var sw1In = E('input', { 'type': 'text', 'id': 'zxic-gpon-omci-sw1', 'class': 'cbi-input-text', 'maxlength': '14', 'style': 'width:130px;', 'value': g.cfg_omci_sw_ver1 || 'V9.1.10', 'placeholder': 'V9.1.10' });
+					var rebChk = E('input', { 'type': 'checkbox', 'id': 'zxic-gpon-omci-reb', 'checked': (g.cfg_omci_reboot === 1) ? 'checked' : null });
+
+					gponCfg.appendChild(E('div', { 'style': 'margin-bottom:10px;padding:10px 12px;border:1px solid #ddd;border-radius:4px;' }, [
+						E('div', { 'style': 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;' }, [
+							E('label', { 'style': 'font-weight:600;' }, ['Serial (SN): ', snIn]),
+							E('label', { 'style': 'font-weight:600;' }, ['PLOAM Password: ', pwdIn]),
+							E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [txChk, 'TX Laser ON']),
+							E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [ledChk, 'PON/LOS LEDs'])
+						]),
+						E('div', { 'style': 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #eee;' }, [
+							E('label', { 'style': 'font-weight:600;' }, ['OMCI Mode: ', modeSel]),
+							E('label', { 'style': 'font-weight:600;' }, ['HW Ver (ME 256): ', hwIn]),
+							E('label', { 'style': 'font-weight:600;' }, ['Equip ID (ME 257): ', eqIn]),
+							E('label', { 'style': 'font-weight:600;' }, ['SW0 (ME 7): ', sw0In]),
+							E('label', { 'style': 'font-weight:600;' }, ['SW1 (ME 7): ', sw1In]),
+							E('label', { 'style': 'font-weight:600;display:inline-flex;align-items:center;gap:4px;' }, [rebChk, 'Allow OLT Reboot']),
+							E('button', {
+								'class': 'btn cbi-button cbi-button-apply',
+								'click': function() {
+									var sn = (document.getElementById('zxic-gpon-sn').value || 'auto').trim();
+									var pwd = document.getElementById('zxic-gpon-pwd').value || '';
+									var txDis = document.getElementById('zxic-gpon-tx').checked ? 0 : 1;
+									var ledEn = document.getElementById('zxic-gpon-led').checked ? 1 : 0;
+									var omciMode = document.getElementById('zxic-gpon-omci-mode').value || 'sfu';
+									var omciHw = (document.getElementById('zxic-gpon-omci-hw').value || 'V9.1.10').trim();
+									var omciEq = (document.getElementById('zxic-gpon-omci-eq').value || 'F6600P').trim();
+									var omciSw0 = (document.getElementById('zxic-gpon-omci-sw0').value || 'V9.1.10').trim();
+									var omciSw1 = (document.getElementById('zxic-gpon-omci-sw1').value || 'V9.1.10').trim();
+									var omciReb = document.getElementById('zxic-gpon-omci-reb').checked ? 1 : 0;
+									callSetGpon(1, txDis, sn, pwd, ledEn, omciMode, omciHw, omciEq, omciSw0, omciSw1, omciReb).then(function(res) {
+										ui.addNotification(null, E('p', res.message || res.error || 'Saved'), res.ok ? 'info' : 'danger');
+									});
+								}
+							}, 'Save & Apply GPON')
+						])
 					]));
 				}
 
@@ -490,7 +518,13 @@ return view.extend({
 							var pwd = (document.getElementById('zxic-gpon-pwd') && document.getElementById('zxic-gpon-pwd').value) || '';
 							var txDis = (document.getElementById('zxic-gpon-tx') && document.getElementById('zxic-gpon-tx').checked) ? 0 : 1;
 							var ledEn = (document.getElementById('zxic-gpon-led') && !document.getElementById('zxic-gpon-led').checked) ? 0 : 1;
-							callSetGpon(next, next ? txDis : 1, sn, pwd, ledEn).then(function(res) {
+							var omciMode = (document.getElementById('zxic-gpon-omci-mode') && document.getElementById('zxic-gpon-omci-mode').value) || g.cfg_omci_mode || 'sfu';
+							var omciHw = (document.getElementById('zxic-gpon-omci-hw') && document.getElementById('zxic-gpon-omci-hw').value.trim()) || g.cfg_omci_hw_ver || 'V9.1.10';
+							var omciEq = (document.getElementById('zxic-gpon-omci-eq') && document.getElementById('zxic-gpon-omci-eq').value.trim()) || g.cfg_omci_equip_id || 'F6600P';
+							var omciSw0 = (document.getElementById('zxic-gpon-omci-sw0') && document.getElementById('zxic-gpon-omci-sw0').value.trim()) || g.cfg_omci_sw_ver0 || 'V9.1.10';
+							var omciSw1 = (document.getElementById('zxic-gpon-omci-sw1') && document.getElementById('zxic-gpon-omci-sw1').value.trim()) || g.cfg_omci_sw_ver1 || 'V9.1.10';
+							var omciReb = (document.getElementById('zxic-gpon-omci-reb') && document.getElementById('zxic-gpon-omci-reb').checked) ? 1 : 0;
+							callSetGpon(next, next ? txDis : 1, sn, pwd, ledEn, omciMode, omciHw, omciEq, omciSw0, omciSw1, omciReb).then(function(res) {
 								ui.addNotification(null, E('p', res.message || res.error || 'Done'), res.ok ? 'info' : 'danger');
 							});
 						}

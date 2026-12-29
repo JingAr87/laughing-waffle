@@ -115,6 +115,8 @@ do_status() {
 	local gpon_sup=0 gpon_en=0 gpon_ddm="" gpon_mac_loaded=0
 	local gpon_state="" gpon_sn="" gpon_onuid="" gpon_serdes="" gpon_rx_ploam="0" gpon_tx_ploam="0"
 	local gpon_cfg_sn="auto" gpon_cfg_pwd="" gpon_cfg_tx_dis="1" gpon_cfg_led="1"
+	local gpon_cfg_omci_mode="sfu" gpon_cfg_omci_hw="V9.1.10" gpon_cfg_omci_eq="F6600P"
+	local gpon_cfg_omci_sw0="V9.1.10" gpon_cfg_omci_sw1="V9.1.10" gpon_cfg_omci_reb="0"
 	local gpon_omcc="0" gpon_tcont="0" gpon_gem="0"
 	if [ -x /usr/sbin/f6600p-bob ]; then
 		gpon_sup=1
@@ -123,6 +125,12 @@ do_status() {
 		gpon_cfg_pwd=$(uci -q get gpon.global.ploam_pwd || echo "")
 		gpon_cfg_tx_dis=$(uci -q get gpon.global.tx_disable || echo "1")
 		gpon_cfg_led=$(uci -q get gpon.global.led_control || echo "1")
+		gpon_cfg_omci_mode=$(uci -q get gpon.global.omci_mode || echo "sfu")
+		gpon_cfg_omci_hw=$(uci -q get gpon.global.omci_hw_ver || echo "V9.1.10")
+		gpon_cfg_omci_eq=$(uci -q get gpon.global.omci_equip_id || echo "F6600P")
+		gpon_cfg_omci_sw0=$(uci -q get gpon.global.omci_sw_ver0 || echo "V9.1.10")
+		gpon_cfg_omci_sw1=$(uci -q get gpon.global.omci_sw_ver1 || echo "V9.1.10")
+		gpon_cfg_omci_reb=$(uci -q get gpon.global.omci_reboot || echo "0")
 		if [ "$gpon_en" = "1" ] && [ -c /dev/i2c-0 ]; then
 			gpon_ddm=$(/usr/sbin/f6600p-bob ddm --json 2>/dev/null)
 		fi
@@ -227,6 +235,12 @@ do_status() {
 	json_add_string "cfg_pwd" "$gpon_cfg_pwd"
 	json_add_int "cfg_tx_disable" "${gpon_cfg_tx_dis:-1}"
 	json_add_int "cfg_led_control" "${gpon_cfg_led:-1}"
+	json_add_string "cfg_omci_mode" "$gpon_cfg_omci_mode"
+	json_add_string "cfg_omci_hw_ver" "$gpon_cfg_omci_hw"
+	json_add_string "cfg_omci_equip_id" "$gpon_cfg_omci_eq"
+	json_add_string "cfg_omci_sw_ver0" "$gpon_cfg_omci_sw0"
+	json_add_string "cfg_omci_sw_ver1" "$gpon_cfg_omci_sw1"
+	json_add_int "cfg_omci_reboot" "${gpon_cfg_omci_reb:-0}"
 	json_close_object
 
 	json_dump
@@ -460,6 +474,12 @@ do_set_gpon() {
 	json_get_var gpon_sn gpon_sn
 	json_get_var ploam_pwd ploam_pwd
 	json_get_var led_control led_control
+	json_get_var omci_mode omci_mode
+	json_get_var omci_hw_ver omci_hw_ver
+	json_get_var omci_equip_id omci_equip_id
+	json_get_var omci_sw_ver0 omci_sw_ver0
+	json_get_var omci_sw_ver1 omci_sw_ver1
+	json_get_var omci_reboot omci_reboot
 
 	if [ ! -x /usr/sbin/f6600p-bob ] || [ ! -x /etc/init.d/gpon ]; then
 		json_init
@@ -476,6 +496,14 @@ do_set_gpon() {
 	fi
 	[ -n "$tx_disable" ] && uci set gpon.global.tx_disable="$tx_disable"
 	[ -n "$led_control" ] && uci set gpon.global.led_control="$led_control"
+	case "$omci_mode" in
+		sfu|hgu) uci set gpon.global.omci_mode="$omci_mode" ;;
+	esac
+	[ -n "$omci_hw_ver" ] && uci set gpon.global.omci_hw_ver="$omci_hw_ver"
+	[ -n "$omci_equip_id" ] && uci set gpon.global.omci_equip_id="$omci_equip_id"
+	[ -n "$omci_sw_ver0" ] && uci set gpon.global.omci_sw_ver0="$omci_sw_ver0"
+	[ -n "$omci_sw_ver1" ] && uci set gpon.global.omci_sw_ver1="$omci_sw_ver1"
+	[ -n "$omci_reboot" ] && uci set gpon.global.omci_reboot="$omci_reboot"
 
 	if [ "$enabled" = "1" ] || [ "$enabled" = "true" ]; then
 		uci set gpon.global.enabled='1'
@@ -504,7 +532,7 @@ do_set_gpon() {
 
 case "$1" in
 	list)
-		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" }, "set_cpu_oc": { "mhz": 1000, "apply_on_boot": 0 }, "set_gpon": { "enabled": 0, "tx_disable": 1, "gpon_sn": "string", "ploam_pwd": "string", "led_control": 1 } }'
+		echo '{ "status": {}, "history": {}, "switch_band": { "mode": "string" }, "switch_fwslot": { "slot": "string" }, "set_cpu_oc": { "mhz": 1000, "apply_on_boot": 0 }, "set_gpon": { "enabled": 0, "tx_disable": 1, "gpon_sn": "string", "ploam_pwd": "string", "led_control": 1, "omci_mode": "string", "omci_hw_ver": "string", "omci_equip_id": "string", "omci_sw_ver0": "string", "omci_sw_ver1": "string", "omci_reboot": 0 } }'
 		;;
 	call)
 		case "$2" in
