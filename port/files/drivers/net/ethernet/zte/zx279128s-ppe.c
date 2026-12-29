@@ -47,11 +47,24 @@ struct zx_ppe_entry {
 	unsigned long		cookie;
 	struct zx_ppe_tuple	tuple;
 	bool			wifi_ul;
+	bool			dir_down;
+	bool			pon_up;
 	u16			hash;	/* 0-255 bank 0, 256-383 bank 1 */
 	u16			flow;
 	u16			nh;
 	u8			subnet;
 };
+
+/* Pre-loaded Packet Modifier command programs in ZX_PM_CMD (table 3) */
+#define ZX_PM_CMD_NOP			0
+#define ZX_PM_CMD_ADD_VLAN		1
+#define ZX_PM_CMD_DEL_VLAN		4
+#define ZX_PM_CMD_ADD_VLAN_PPPOE	8
+#define ZX_PM_CMD_DEL_VLAN_PPPOE_V4	16
+#define ZX_PM_CMD_DEL_VLAN_PPPOE_V6	24
+#define ZX_PM_CMD_ADD_PPPOE		32
+#define ZX_PM_CMD_DEL_PPPOE_V4		36
+#define ZX_PM_CMD_DEL_PPPOE_V6		42
 
 const struct rhashtable_params zx_ppe_ht_params = {
 	.head_offset		= offsetof(struct zx_ppe_entry, node),
@@ -180,10 +193,10 @@ static int zx_ppe_halfwords(const struct zx_ppe_tuple *t, u16 hw[19])
 }
 
 /* Hash slot of a tuple in bank 0 (0-255) and bank 1 (256-383).  The key is
- * 45 bytes: header (extract rule id at bit 23, direction bit 32 = 0) and
- * the extracted halfwords from bit 33.
+ * 45 bytes: header (extract rule id at bit 23, direction bit 32: 0=up, 1=down)
+ * and the extracted halfwords from bit 33.
  */
-static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
+static void zx_ppe_slots(const struct zx_ppe_tuple *t, bool dir_down, u16 slot[2])
 {
 	u8 key[45] = {};
 	u16 hw[19];
@@ -191,6 +204,8 @@ static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
 
 	n = zx_ppe_halfwords(t, hw);
 	zx_ppe_put_bits(key, 23, 8, t->is_v6 ? ZX_PPE_V6_RULE : ZX_PPE_V4_RULE);
+	if (dir_down)
+		zx_ppe_put_bits(key, 32, 1, 1);
 	for (i = 0; i < n; i++)
 		zx_ppe_put_bits(key, 33 + 16 * i, 16, hw[i]);
 	slot[0] = zx_ppe_crc(0x04c11db7, key, sizeof(key)) & 0xff;
@@ -198,13 +213,13 @@ static void zx_ppe_slots(const struct zx_ppe_tuple *t, u16 slot[2])
 }
 
 /*
- * Classifier entry: rewrite index, egress port and forward flag, then the
- * key. Words 1-3 are the same constants in every entry of the stock
- * firmware, and so is the 0x44 in word 0.
+ * Classifier entry: rewrite index, egress port (UNI brport or 12-bit GPON GEM
+ * port) + upstream T-CONT, packet length delta, and forward flag, then the key.
  * Returns the number of 32-bit words populated (9 for IPv4, 15 for IPv6).
  */
 static int zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow,
-			     int brport, u32 w[15])
+			     u16 egress_id, u8 tcont, bool dir_down,
+			     bool pon_egress, u8 pkt_len_enc, u32 w[15])
 {
 	u8 rule = t->is_v6 ? ZX_PPE_V6_RULE : ZX_PPE_V4_RULE;
 	u8 key[44] = {};
@@ -212,15 +227,23 @@ static int zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow,
 	int i, n, key_words;
 
 	n = zx_ppe_halfwords(t, hw);
-	/* valid (bit 6), upstream (bit 5 = 0), rule_id[7:4] in bits 3:0;
+	/* valid (bit 6), direct (bit 5: 0=up, 1=down), rule_id[7:4] in bits 3:0;
 	 * rule_id[3:0] lives in w[3] bits 31:28 (0x80000000 for 0x98).
 	 */
-	zx_ppe_put_bits(key, 0, 8, 0x40 | (rule >> 4));
+	zx_ppe_put_bits(key, 0, 8, 0x40 | (dir_down ? 0x20 : 0) | (rule >> 4));
+	zx_ppe_put_bits(key, 20, 1, 1);				/* da_known */
+	if (pon_egress) {
+		zx_ppe_put_bits(key, 18, 1, 1);			/* gemport_valid */
+		if (tcont & 0x20)
+			zx_ppe_put_bits(key, 19, 1, 1);		/* tcont_high */
+	}
 	for (i = 0; i < n; i++)
 		zx_ppe_put_bits(key, 24 + 16 * i, 16, hw[i]);
 	w[0] = FIELD_PREP(ZX_CLA_W0_FLOW, flow) | ZX_CLA_W0_FWD |
-	       FIELD_PREP(ZX_CLA_W0_EGRESS, brport) | ZX_CLA_W0_BITS;
-	w[1] = 0xfa11c000;
+	       FIELD_PREP(ZX_CLA_W0_EGRESS, egress_id) |
+	       FIELD_PREP(ZX_CLA_W0_TCONT, pon_egress ? (tcont & 0x1f) : 0) |
+	       ZX_CLA_W0_BITS;
+	w[1] = 0xfa11c000 | FIELD_PREP(ZX_CLA_W1_PKT_LEN, pkt_len_enc);
 	w[2] = 0x00000608;
 	w[3] = (u32)(rule & 0xf) << 28;
 	key_words = t->is_v6 ? 11 : 5;
@@ -235,6 +258,7 @@ struct zx_ppe_rewrite {
 	__be16	new_sport, new_dport;
 	u8	subnet;
 	u16	nh;
+	u16	sub_ram;
 };
 
 /* Packet modifier flow entry (12 bytes, little-endian bit fields) */
@@ -257,14 +281,29 @@ static void zx_ppe_flow_entry(const struct zx_ppe_rewrite *r, u32 w[3])
 	zx_ppe_put_bits(b, 40, 1, r->sip);
 	zx_ppe_put_bits(b, 41, 4, r->subnet);
 	zx_ppe_put_bits(b, 50, 9, r->nh);
+	zx_ppe_put_bits(b, 59, 10, r->sub_ram);
 	w[0] = get_unaligned_le32(b);
 	w[1] = get_unaligned_le32(b + 4);
 	w[2] = get_unaligned_le32(b + 8);
 }
 
-/* Subnet: source MAC and (for SNAT) source IP of rewritten frames */
+/* Packet modifier sub-RAM entry (64 bits, ZX_PM_SUB table 6) */
+static void zx_ppe_sub_entry(bool pppoe_en, u16 cmd_addr, u16 vlan_addr, u32 w[2])
+{
+	u8 b[8] = {};
+
+	if (pppoe_en)
+		zx_ppe_put_bits(b, 11, 1, 1);
+	zx_ppe_put_bits(b, 13, 13, cmd_addr);
+	zx_ppe_put_bits(b, 26, 10, vlan_addr);
+	zx_ppe_put_bits(b, 36, 9, 0x1ff);		/* modi_dat_addr = unused */
+	w[0] = get_unaligned_le32(b);
+	w[1] = get_unaligned_le32(b + 4);
+}
+
+/* Subnet: source MAC, SNAT IP, and optional PPPoE session ID */
 static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
-			     __be32 ip)
+			     __be32 ip, u16 pppoe_sid)
 {
 	int i, free = -1;
 	u32 w[2];
@@ -272,7 +311,8 @@ static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
 	for (i = 0; i < ZX_PPE_SUBNETS; i++) {
 		if (adapter->ppe_subnet[i].refs &&
 		    ether_addr_equal(adapter->ppe_subnet[i].mac, mac) &&
-		    adapter->ppe_subnet[i].ip == ip) {
+		    adapter->ppe_subnet[i].ip == ip &&
+		    adapter->ppe_subnet[i].pppoe_sid == pppoe_sid) {
 			adapter->ppe_subnet[i].refs++;
 			return i;
 		}
@@ -286,8 +326,15 @@ static int zx_ppe_subnet_get(struct zx_eth_adapter *adapter, const u8 *mac,
 	if (zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SRC_MAC, free, w, 2))
 		return -ETIMEDOUT;
 	writel(be32_to_cpu(ip), adapter->base + ZX_PP_SNAT_IP(free));
+	if (pppoe_sid) {
+		u32 sid = pppoe_sid;
+
+		if (zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_PPPOE, free, &sid, 1))
+			return -ETIMEDOUT;
+	}
 	ether_addr_copy(adapter->ppe_subnet[free].mac, mac);
 	adapter->ppe_subnet[free].ip = ip;
+	adapter->ppe_subnet[free].pppoe_sid = pppoe_sid;
 	adapter->ppe_subnet[free].refs = 1;
 	return free;
 }
@@ -337,10 +384,17 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	struct zx_ppe_rewrite rw = {};
 	struct zx_ppe_tuple t = {};
 	struct net_device *odev = NULL;
+	struct net_device *pon_dev = READ_ONCE(adapter->pon_dev);
 	struct zx_ppe_entry *e;
 	struct ethhdr eth = {};
 	__be32 new_saddr = 0, new_daddr = 0;
 	bool is_wifi_ingress = false;
+	bool is_pon_ingress = false;
+	bool is_pon_egress = false;
+	bool push_vlan = false, pop_vlan = false;
+	bool push_pppoe = false, pop_pppoe = false;
+	u16 vlan_vid = 0, pppoe_sid = 0, egress_id = 0, cmd_addr = ZX_PM_CMD_NOP;
+	u8 vlan_prio = 0, pon_tcont = 0, pkt_len_enc = 0;
 	u16 slot[2];
 	u32 w[17];
 	int i, ret, brport, subnet, flow, nh, hash_words;
@@ -348,22 +402,26 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if (rhashtable_lookup_fast(&adapter->ppe_flows, &f->cookie, zx_ppe_ht_params))
 		return -EEXIST;
 
-	/* the hardware sees frames from our switch ports and IDM Wi-Fi ports */
+	/* the hardware sees frames from our switch ports, PON port, and IDM Wi-Fi ports */
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
 		struct flow_match_meta match;
 
 		flow_rule_match_meta(rule, &match);
-		for (i = 0; i < ZX_NUM_PORTS; i++)
-			if (adapter->ports[i] &&
-			    adapter->ports[i]->ifindex == match.key->ingress_ifindex)
-				break;
-		if (i == ZX_NUM_PORTS) {
-			if (zx_idm_ifindex_is_wifi(adapter, match.key->ingress_ifindex) ||
-			    zx_idm_ifindex_is_bridge(adapter, match.key->ingress_ifindex)) {
-				is_wifi_ingress = true;
-			} else {
-				adapter->ppe_skip_in++;
-				return -EOPNOTSUPP;
+		if (pon_dev && pon_dev->ifindex == match.key->ingress_ifindex) {
+			is_pon_ingress = true;
+		} else {
+			for (i = 0; i < ZX_NUM_PORTS; i++)
+				if (adapter->ports[i] &&
+				    adapter->ports[i]->ifindex == match.key->ingress_ifindex)
+					break;
+			if (i == ZX_NUM_PORTS) {
+				if (zx_idm_ifindex_is_wifi(adapter, match.key->ingress_ifindex) ||
+				    zx_idm_ifindex_is_bridge(adapter, match.key->ingress_ifindex)) {
+					is_wifi_ingress = true;
+				} else {
+					adapter->ppe_skip_in++;
+					return -EOPNOTSUPP;
+				}
 			}
 		}
 	}
@@ -472,11 +530,34 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 			break;
 		case FLOW_ACTION_CSUM:
 			break;
+		case FLOW_ACTION_VLAN_PUSH:
+			if (push_vlan || act->vlan.proto != htons(ETH_P_8021Q)) {
+				adapter->ppe_skip_act++;
+				return -EOPNOTSUPP;
+			}
+			push_vlan = true;
+			vlan_vid = act->vlan.vid & 0xfff;
+			vlan_prio = act->vlan.prio & 7;
+			break;
+		case FLOW_ACTION_VLAN_POP:
+			if (pop_vlan) {
+				adapter->ppe_skip_act++;
+				return -EOPNOTSUPP;
+			}
+			pop_vlan = true;
+			break;
+		case FLOW_ACTION_PPPOE_PUSH:
+			if (push_pppoe || !act->pppoe.sid) {
+				adapter->ppe_skip_act++;
+				return -EOPNOTSUPP;
+			}
+			push_pppoe = true;
+			pppoe_sid = act->pppoe.sid;
+			break;
 		case FLOW_ACTION_REDIRECT:
 			odev = act->dev;
 			break;
 		default:
-			/* VLAN, PPPoE and tunnel encapsulation are not supported */
 			adapter->ppe_skip_act++;
 			return -EOPNOTSUPP;
 		}
@@ -490,15 +571,61 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		adapter->ppe_skip_mac++;
 		return -EOPNOTSUPP;
 	}
-	if (zx_eth_is_port(odev)) {
+	if (pon_dev && odev == pon_dev) {
+		u16 gem = READ_ONCE(adapter->pon_gem_port);
+
+		if (!gem || is_pon_ingress) {
+			adapter->ppe_skip_out++;
+			return -EOPNOTSUPP;
+		}
+		is_pon_egress = true;
+		egress_id = gem;
+		pon_tcont = READ_ONCE(adapter->pon_tcont);
+		WRITE_ONCE(adapter->pon_pppoe_active, push_pppoe);
+	} else if (zx_eth_is_port(odev)) {
 		brport = ZX_BRPORT(((struct zx_eth_priv *)netdev_priv(odev))->port);
+		egress_id = brport;
 	} else if (zx_idm_dev_to_brport(adapter, odev, &brport)) {
 		/* direct Wi-Fi netdev */
+		egress_id = brport;
 	} else if (zx_idm_ifindex_is_bridge(adapter, odev->ifindex) &&
 		   zx_idm_mac_to_brport(adapter, eth.h_dest, &brport)) {
 		/* br-lan egress resolved to IDM Wi-Fi STA port (bp=6 or 7) */
+		egress_id = brport;
 	} else {
 		adapter->ppe_skip_out++;
+		return -EOPNOTSUPP;
+	}
+
+	/* Linux nf_flow_table_offload does not emit FLOW_ACTION_PPPOE_POP;
+	 * infer downstream PPPoE decap on pon0 when the active GPON WAN uses PPPoE.
+	 */
+	if (is_pon_ingress && !push_pppoe && READ_ONCE(adapter->pon_pppoe_active))
+		pop_pppoe = true;
+
+	/* Select static Packet Modifier command program and 4B-unit length delta */
+	if (push_vlan && push_pppoe) {
+		cmd_addr = ZX_PM_CMD_ADD_VLAN_PPPOE;
+		pkt_len_enc = 0x03;	/* +12B */
+	} else if (pop_vlan && pop_pppoe) {
+		cmd_addr = t.is_v6 ? ZX_PM_CMD_DEL_VLAN_PPPOE_V6 :
+				     ZX_PM_CMD_DEL_VLAN_PPPOE_V4;
+		pkt_len_enc = 0x13;	/* -12B */
+	} else if (push_vlan && !pop_vlan && !pop_pppoe) {
+		cmd_addr = ZX_PM_CMD_ADD_VLAN;
+		pkt_len_enc = 0x01;	/* +4B */
+	} else if (pop_vlan && !push_vlan && !push_pppoe) {
+		cmd_addr = ZX_PM_CMD_DEL_VLAN;
+		pkt_len_enc = 0x11;	/* -4B */
+	} else if (push_pppoe && !push_vlan && !pop_vlan) {
+		cmd_addr = ZX_PM_CMD_ADD_PPPOE;
+		pkt_len_enc = 0x02;	/* +8B */
+	} else if (pop_pppoe && !push_vlan && !pop_vlan) {
+		cmd_addr = t.is_v6 ? ZX_PM_CMD_DEL_PPPOE_V6 :
+				     ZX_PM_CMD_DEL_PPPOE_V4;
+		pkt_len_enc = 0x12;	/* -8B */
+	} else if (push_vlan || pop_vlan || push_pppoe || pop_pppoe) {
+		adapter->ppe_skip_act++;
 		return -EOPNOTSUPP;
 	}
 
@@ -509,7 +636,7 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 		rw.dport = rw.new_dport != t.dport;
 	}
 
-	zx_ppe_slots(&t, slot);
+	zx_ppe_slots(&t, is_pon_ingress, slot);
 	if (!test_bit(slot[0], adapter->ppe_hash_used))
 		slot[1] = slot[0];
 	else if (test_bit(slot[1], adapter->ppe_hash_used))
@@ -519,7 +646,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if (!e)
 		return -ENOMEM;
 
-	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0);
+	subnet = zx_ppe_subnet_get(adapter, eth.h_source, rw.sip ? new_saddr : 0,
+				   push_pppoe ? pppoe_sid : 0);
 	if (subnet < 0) {
 		ret = subnet;
 		goto err_free;
@@ -536,6 +664,22 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	}
 	rw.subnet = subnet;
 	rw.nh = nh;
+	rw.sub_ram = (cmd_addr != ZX_PM_CMD_NOP) ? flow : 0;
+
+	if (push_vlan) {
+		u32 vword = vlan_vid | ((u32)vlan_prio << 13);
+
+		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_VLAN, flow, &vword, 1);
+		if (ret)
+			goto err_nh;
+	}
+	if (rw.sub_ram) {
+		zx_ppe_sub_entry(push_pppoe || pop_pppoe, cmd_addr,
+				 push_vlan ? flow : 0x3ff, w);
+		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, rw.sub_ram, w, 2);
+		if (ret)
+			goto err_nh;
+	}
 
 	/* next hop: new destination IP (used for DNAT) and MAC */
 	w[0] = rw.dip ? be32_to_cpu(new_daddr) : 0;
@@ -544,13 +688,16 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	if (ret)
 		goto err_nh;
 	zx_ppe_flow_entry(&rw, w);
-	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_FLOW, flow, w, 3);
+	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_FLOW,
+			  flow | (is_pon_ingress ? 1024 : 0), w, 3);
 	if (ret)
 		goto err_nh;
 	ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, slot[1], w, 0);
 	if (ret)
 		goto err_nh;
-	hash_words = zx_ppe_hash_entry(&t, flow, brport, w);
+	hash_words = zx_ppe_hash_entry(&t, flow, egress_id, pon_tcont,
+				       is_pon_ingress, is_pon_egress,
+				       pkt_len_enc, w);
 	ret = zx_pp_write(adapter, ZX_CLA_BASE,
 			  slot[1] < ZX_PPE_HASH0_SIZE ? ZX_CLA_HASH0 : ZX_CLA_HASH1,
 			  slot[1] % ZX_PPE_HASH0_SIZE, w, hash_words);
@@ -560,6 +707,8 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	e->cookie = f->cookie;
 	e->tuple = t;
 	e->wifi_ul = is_wifi_ingress;
+	e->dir_down = is_pon_ingress;
+	e->pon_up = is_pon_egress;
 	e->hash = slot[1];
 	e->flow = flow;
 	e->nh = nh;
@@ -640,6 +789,10 @@ int zx_ppe_flow_stats(struct zx_eth_adapter *adapter,
 		return -ETIMEDOUT;
 	if (hit & 1) {
 		f->stats.lastused = jiffies;
+		if (e->pon_up)
+			adapter->ppe_pon_up_hits++;
+		else if (e->dir_down)
+			adapter->ppe_pon_dn_hits++;
 		zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_AGING, e->hash, NULL, 0);
 	}
 	return 0;
@@ -721,6 +874,24 @@ void zx_update_traps(struct zx_eth_adapter *adapter)
 	else
 		val |= ZX_SPA_REG_PKT_TCP_ACK;
 	writel(val, base + ZX_SPA_UP_REG_PKT_EN + 8);
+
+	/* Downstream PON traps: let PPPoE IPv4/IPv6 data and pure TCP ACKs
+	 * reach CLA when offload is active, while keeping PPPoE Discovery /
+	 * LCP / IPCP (bit 20) trapped to the CPU.
+	 */
+	val = readl(base + ZX_SPA_DN_REG_PKT_EN);
+	if (fwd)
+		val &= ~ZX_SPA_DN_PPPOE_DATA;
+	else
+		val |= ZX_SPA_DN_PPPOE_DATA;
+	writel(val, base + ZX_SPA_DN_REG_PKT_EN);
+
+	val = readl(base + ZX_SPA_DN_REG_PKT_EN + 8);
+	if (fwd)
+		val &= ~ZX_SPA_REG_PKT_TCP_ACK;
+	else
+		val |= ZX_SPA_REG_PKT_TCP_ACK;
+	writel(val, base + ZX_SPA_DN_REG_PKT_EN + 8);
 	spin_unlock(&adapter->trap_lock);
 }
 
@@ -735,15 +906,16 @@ void zx_update_mac_tables(struct zx_eth_adapter *adapter)
 {
 	static const u8 none[ETH_ALEN];
 	void __iomem *base = adapter->base;
-	const u8 *addrs[ZX_NUM_PORTS];
+	struct net_device *pon_dev = READ_ONCE(adapter->pon_dev);
+	const u8 *addrs[ZX_NUM_PORTS + 1];
 	int i, j, n = 0;
 	u32 w[2];
 
 	lockdep_assert_held(&adapter->ppe_lock);
 
-	/* each distinct port address once */
-	for (i = 0; i < ZX_NUM_PORTS; i++) {
-		struct net_device *dev = adapter->ports[i];
+	/* each distinct port address once (switch ports + optional pon0) */
+	for (i = 0; i < ZX_NUM_PORTS + 1; i++) {
+		struct net_device *dev = i < ZX_NUM_PORTS ? adapter->ports[i] : pon_dev;
 
 		if (!dev)
 			continue;
@@ -764,6 +936,82 @@ void zx_update_mac_tables(struct zx_eth_adapter *adapter)
 				 !adapter->ppe_active && i < n ? addrs[i] : none);
 }
 
+static int zx_ppe_load_cmd_seq(struct zx_eth_adapter *adapter, u16 base_addr,
+			       const u32 *cmds, int n)
+{
+	int i, ret;
+
+	for (i = 0; i < n; i++) {
+		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_CMD,
+				  base_addr + i, &cmds[i], 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int zx_ppe_init_pm_cmds(struct zx_eth_adapter *adapter)
+{
+	/* Bit 23 (0x00800000) is last_cmd; without it PM falls through to the next entry */
+	static const u32 seq_nop[] = { 0x00810000 };
+	static const u32 seq_add_vlan[] = {
+		0x00020006, 0x0006aa80, 0x00810000,
+	};
+	static const u32 seq_del_vlan[] = {
+		0x00020006, 0x00090000, 0x00810000,
+	};
+	static const u32 seq_add_vlan_pppoe[] = {
+		0x00020006, 0x0006aa80, 0x00028000,
+		0x00058864, 0x000a0000, 0x00810000,
+	};
+	static const u32 seq_del_vlan_pppoe_v4[] = {
+		0x00020006, 0x00090000, 0x00028000,
+		0x00050800, 0x00030004, 0x00810000,
+	};
+	static const u32 seq_del_vlan_pppoe_v6[] = {
+		0x00020006, 0x00090000, 0x00028000,
+		0x000586dd, 0x00030004, 0x00810000,
+	};
+	static const u32 seq_add_pppoe[] = {
+		0x00020006, 0x00058864, 0x000a0000, 0x00810000,
+	};
+	static const u32 seq_del_pppoe_v4[] = {
+		0x00020006, 0x00050800, 0x00030004, 0x00810000,
+	};
+	static const u32 seq_del_pppoe_v6[] = {
+		0x00020006, 0x000586dd, 0x00030004, 0x00810000,
+	};
+	int ret;
+
+	writel(ETH_P_8021Q, adapter->base + ZX_PP_TPID0);
+	ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_NOP, seq_nop, ARRAY_SIZE(seq_nop));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_ADD_VLAN,
+					  seq_add_vlan, ARRAY_SIZE(seq_add_vlan));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_DEL_VLAN,
+					  seq_del_vlan, ARRAY_SIZE(seq_del_vlan));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_ADD_VLAN_PPPOE,
+					  seq_add_vlan_pppoe, ARRAY_SIZE(seq_add_vlan_pppoe));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_DEL_VLAN_PPPOE_V4,
+					  seq_del_vlan_pppoe_v4, ARRAY_SIZE(seq_del_vlan_pppoe_v4));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_DEL_VLAN_PPPOE_V6,
+					  seq_del_vlan_pppoe_v6, ARRAY_SIZE(seq_del_vlan_pppoe_v6));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_ADD_PPPOE,
+					  seq_add_pppoe, ARRAY_SIZE(seq_add_pppoe));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_DEL_PPPOE_V4,
+					  seq_del_pppoe_v4, ARRAY_SIZE(seq_del_pppoe_v4));
+	if (!ret)
+		ret = zx_ppe_load_cmd_seq(adapter, ZX_PM_CMD_DEL_PPPOE_V6,
+					  seq_del_pppoe_v6, ARRAY_SIZE(seq_del_pppoe_v6));
+	return ret;
+}
+
 /*
  * Routed frames must reach the classifier: mark our MACs as routed (ONU
  * MAC table) and stop trapping IPv4 and frames to our MACs straight to the
@@ -772,7 +1020,6 @@ void zx_update_mac_tables(struct zx_eth_adapter *adapter)
  */
 static int zx_ppe_start(struct zx_eth_adapter *adapter)
 {
-	static const u32 cmd = 0x00010000;
 	void __iomem *base = adapter->base;
 	int i, ret;
 
@@ -787,7 +1034,7 @@ static int zx_ppe_start(struct zx_eth_adapter *adapter)
 		writel(zx_ppe_reg_vals[i], base + zx_ppe_regs[i]);
 	}
 
-	ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_CMD, 0, &cmd, 1);
+	ret = zx_ppe_init_pm_cmds(adapter);
 	if (!ret)
 		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, 0, zx_ppe_sub, 2);
 	if (!ret)
@@ -888,10 +1135,15 @@ static int zx_ppe_block_cb(enum tc_setup_type type, void *type_data, void *cb_pr
 	switch (f->command) {
 	case FLOW_CLS_REPLACE:
 		ret = zx_ppe_flow_add(adapter, f);
-		if (ret == -EOPNOTSUPP)
+		if (ret == -EOPNOTSUPP) {
 			adapter->ppe_add_skip++;
-		else if (ret && ret != -EEXIST)
+		} else if (ret && ret != -EEXIST) {
 			adapter->ppe_add_fail++;
+			if (ret != -ENOSPC && ret != -EBUSY)
+				dev_info_ratelimited(adapter->dev,
+						     "ppe flow_add failed: %d (flows=%u)\n",
+						     ret, adapter->ppe_count);
+		}
 		break;
 	case FLOW_CLS_DESTROY:
 		ret = zx_ppe_flow_del(adapter, f);
@@ -908,14 +1160,9 @@ static int zx_ppe_block_cb(enum tc_setup_type type, void *type_data, void *cb_pr
 
 static LIST_HEAD(zx_ppe_block_cb_list);
 
-/* One callback for the flowtable of all port netdevs, so each flow is
- * offered once.
- */
-int zx_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
-		    void *type_data)
+int zx_eth_setup_tc_adapter(struct zx_eth_adapter *adapter,
+			    enum tc_setup_type type, void *type_data)
 {
-	struct zx_eth_priv *priv = netdev_priv(dev);
-	struct zx_eth_adapter *adapter = priv->adapter;
 	struct flow_block_offload *f = type_data;
 	struct flow_block_cb *block_cb;
 	int ret = 0;
@@ -969,4 +1216,15 @@ int zx_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+/* One callback for the flowtable of all port netdevs, so each flow is
+ * offered once.
+ */
+int zx_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+		    void *type_data)
+{
+	struct zx_eth_priv *priv = netdev_priv(dev);
+
+	return zx_eth_setup_tc_adapter(priv->adapter, type, type_data);
 }

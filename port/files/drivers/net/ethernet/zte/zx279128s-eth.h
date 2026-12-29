@@ -75,8 +75,10 @@
 /* Switch port attributes (stock tm.ko "spa") */
 #define ZX_SPA_UP_REG_PKT_EN	0x1d4000
 #define ZX_SPA_DN_REG_PKT_EN	0x1d4040
+#define  ZX_SPA_DN_PPPOE_CTRL	BIT(20)		/* word 0: PPPoE disc/LCP/IPCP */
+#define  ZX_SPA_DN_PPPOE_DATA	BIT(27)		/* word 0: PPPoE IPv4/IPv6 data */
 #define ZX_SPA_TRAP_DMAC	0x1d41a0	/* 8 bytes per entry */
-#define  ZX_SPA_TRAP_DMAC_NUM	2		/* entries the driver uses */
+#define  ZX_SPA_TRAP_DMAC_NUM	3		/* lan, wan, and optional pon0 */
 #define ZX_SPA_TRAP_PROTO	0x1d41c0
 #define ZX_SPA_TRAP_ETH_TYPE	0x1d41c4	/* 4 x 16 bits, big end first */
 #define ZX_SPA_PORT_EN(i)	(0x1d428c + 4 * (i))
@@ -216,9 +218,12 @@
 #define ZX_CLA_AGING		8	/* hit flags, bank 0 then bank 1 */
 #define ZX_PM_FLOW		0	/* rewrite of a flow */
 #define ZX_PM_NEXT_HOP		1	/* new destination IP and MAC */
+#define ZX_PM_VLAN		2	/* VLAN tag values (C-VID/S-VID) */
 #define ZX_PM_CMD		3
 #define ZX_PM_SUB		6
+#define ZX_PM_PPPOE		9	/* PPPoE session ID per subnet (0-15) */
 #define ZX_PM_SRC_MAC		12	/* source MAC of each subnet */
+#define ZX_PP_TPID0		0x3a0118	/* TPID 0 (0x8100) */
 #define ZX_PP_SNAT_IP(s)	(0x3a0400 + (s) * 4)	/* source IP of each subnet */
 
 #define ZX_PPE_HASH0_SIZE	256
@@ -238,11 +243,13 @@
 #define ZX_PPE_V6_INDEX		10
 #define ZX_PPE_V6_RULE		0x00
 
-/* Word 0 of a classifier hash entry */
+/* Word 0 and word 1 of a classifier hash entry */
 #define ZX_CLA_W0_FLOW		GENMASK(31, 25)	/* packet modifier rewrite index */
 #define ZX_CLA_W0_FWD		BIT(24)		/* forward to the egress port */
-#define ZX_CLA_W0_EGRESS	GENMASK(15, 12)	/* bridge port, ZX_BRPORT() */
+#define ZX_CLA_W0_EGRESS	GENMASK(23, 12)	/* bridge port or 12-bit GEM port */
+#define ZX_CLA_W0_TCONT		GENMASK(11, 7)	/* upstream GPON T-CONT low 5 bits */
 #define ZX_CLA_W0_BITS		0x44		/* as in every stock entry */
+#define ZX_CLA_W1_PKT_LEN	GENMASK(13, 9)	/* 5-bit sign-mag len delta (4B units) */
 
 /* Bridge ports: 0 is the PON side, 1-5 are the switch ports 0-4 */
 #define ZX_BRPORT(p)		((p) + 1)
@@ -400,6 +407,7 @@ struct zx_eth_adapter {
 	struct {
 		u8	mac[ETH_ALEN];
 		__be32	ip;
+		u16	pppoe_sid;
 		int	refs;
 	} ppe_subnet[ZX_PPE_SUBNETS];
 	u32			ppe_saved[4];
@@ -411,6 +419,8 @@ struct zx_eth_adapter {
 	u32			ppe_skip_act;
 	u32			ppe_skip_out;
 	u32			ppe_skip_mac;
+	u32			ppe_pon_up_hits;
+	u32			ppe_pon_dn_hits;
 
 	/* Hardware LAN switching between the ports of one Linux bridge */
 	spinlock_t		trap_lock;	/* zx_update_traps() */
@@ -497,6 +507,9 @@ struct zx_eth_adapter {
 	/* Optional modular GPON (omci + pon0) data path hooks */
 	struct net_device	*pon_omci_dev;
 	struct net_device	*pon_dev;
+	u16			pon_gem_port;
+	u8			pon_tcont;
+	bool			pon_pppoe_active;
 	void			(*pon_rx_omci)(struct net_device *dev,
 					       const u8 *data, unsigned int len,
 					       u16 gem_port);
@@ -530,6 +543,10 @@ struct zx_pon_ops {
 
 int zx_eth_register_pon(const struct zx_pon_ops *ops);
 void zx_eth_unregister_pon(void);
+void zx_eth_set_pon_egress(u16 gem_port, u8 tcont);
+void zx_eth_pon_update_mac(void);
+int zx_eth_pon_setup_tc(struct net_device *dev, enum tc_setup_type type,
+			void *type_data);
 netdev_tx_t zx_eth_pon_xmit(struct sk_buff *skb, struct net_device *netdev,
 			    u32 desc0, u32 desc1, bool pad_eth);
 
@@ -538,6 +555,8 @@ extern const struct rhashtable_params zx_ppe_ht_params;
 extern const struct rhashtable_params zx_ppe_ul_ht_params;
 void zx_update_traps(struct zx_eth_adapter *adapter);
 void zx_update_mac_tables(struct zx_eth_adapter *adapter);
+int zx_eth_setup_tc_adapter(struct zx_eth_adapter *adapter,
+			    enum tc_setup_type type, void *type_data);
 int zx_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		    void *type_data);
 

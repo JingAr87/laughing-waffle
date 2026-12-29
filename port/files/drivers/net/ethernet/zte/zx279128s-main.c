@@ -436,12 +436,11 @@ static void zx_pp_init(struct zx_eth_adapter *adapter)
 	usleep_range(1000, 2000);
 
 	writel(0x000200ff, base + ZX_SBRG_PORT_CTRL);
-	/* Stock firmware value.  With the reset value 0x00010000 the bridge
-	 * steered IPv6 unicast arriving on WAN to a queue the driver never
-	 * services, and each frame kept a BMU buffer: about one leaked
-	 * buffer per background WAN frame on an IPv6 network.
+	/* Stock tm_pon_pp_brg_initial(): disable inport/outport VLAN checks
+	 * (bits 15:0 = 0) and keep cpu_chk_en (bit 16) clear so downstream
+	 * VLAN-tagged PON PPE flows are not dropped by the empty SBRG VLAN table.
 	 */
-	writel(0x0000dfdf, base + 0x388008);
+	writel(0x00000000, base + 0x388008);
 	/* The bridge would forward a frame between ports only through VLAN
 	 * table entries, which the driver does not program, so it drops what
 	 * the traps leave.  Frames between two LAN ports must reach the Linux
@@ -451,15 +450,19 @@ static void zx_pp_init(struct zx_eth_adapter *adapter)
 	 * the IPv4 trap for flow offload loses IPv4 between two LAN hosts.
 	 */
 	writel(0x00000000, base + ZX_SBRG_LEARN);
-	writel(0xff5ffdff, base + 0x388340);
-	writel(0x000000fe, base + 0x388344);
+	/* Send unknown unicast on ALL ports including PON (bp=0, bits 9:8=3)
+	 * to CPU, and never flood PON unknown-unicast/broadcast to UNI ports
+	 * (otherwise downstream PON misses loop out wan/lan at line rate).
+	 */
+	writel(0xff5fffff, base + 0x388340);
+	writel(0x00000000, base + 0x388344);
 	writel(0x000000ff, base + 0x388380);
 	writel(0xaaaaaaaa, base + 0x38863c);
 	writel(0x00005555, base + 0x3881c4);
 	writel(0x000bf874, base + 0x388188);
 	writel(0x000000ff, base + 0x3882c0);
 	writel(0x0000ffff, base + 0x388300);
-	writel(0x000000fe, base + 0x388304);
+	writel(0x00000000, base + 0x388304);
 
 	writel(0x0000309a, base + 0x38c080);
 	writel(0, base + 0x38c088);
@@ -749,6 +752,10 @@ int zx_eth_register_pon(const struct zx_pon_ops *ops)
 	WRITE_ONCE(adapter->pon_rx_omci, ops->rx_omci);
 	WRITE_ONCE(adapter->pon_omci_dev, ops->omci_dev);
 	WRITE_ONCE(adapter->pon_dev, ops->pon_dev);
+	mutex_lock(&adapter->ppe_lock);
+	zx_update_mac_tables(adapter);
+	zx_update_traps(adapter);
+	mutex_unlock(&adapter->ppe_lock);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(zx_eth_register_pon);
@@ -762,9 +769,49 @@ void zx_eth_unregister_pon(void)
 	WRITE_ONCE(adapter->pon_omci_dev, NULL);
 	WRITE_ONCE(adapter->pon_dev, NULL);
 	WRITE_ONCE(adapter->pon_rx_omci, NULL);
+	WRITE_ONCE(adapter->pon_gem_port, 0);
+	WRITE_ONCE(adapter->pon_tcont, 0);
+	WRITE_ONCE(adapter->pon_pppoe_active, false);
+	mutex_lock(&adapter->ppe_lock);
+	zx_update_mac_tables(adapter);
+	mutex_unlock(&adapter->ppe_lock);
 	synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(zx_eth_unregister_pon);
+
+void zx_eth_set_pon_egress(u16 gem_port, u8 tcont)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+
+	if (!adapter)
+		return;
+	WRITE_ONCE(adapter->pon_gem_port, gem_port);
+	WRITE_ONCE(adapter->pon_tcont, tcont);
+}
+EXPORT_SYMBOL_GPL(zx_eth_set_pon_egress);
+
+void zx_eth_pon_update_mac(void)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+
+	if (!adapter)
+		return;
+	mutex_lock(&adapter->ppe_lock);
+	zx_update_mac_tables(adapter);
+	mutex_unlock(&adapter->ppe_lock);
+}
+EXPORT_SYMBOL_GPL(zx_eth_pon_update_mac);
+
+int zx_eth_pon_setup_tc(struct net_device *dev, enum tc_setup_type type,
+			void *type_data)
+{
+	struct zx_eth_adapter *adapter = READ_ONCE(zx_pon_adapter);
+
+	if (!adapter)
+		return -ENODEV;
+	return zx_eth_setup_tc_adapter(adapter, type, type_data);
+}
+EXPORT_SYMBOL_GPL(zx_eth_pon_setup_tc);
 
 static void zx_pon_tx_reclaim(struct zx_eth_adapter *adapter)
 {
@@ -1607,12 +1654,13 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
 		   adapter->rx_rel_fail, adapter->rx_bad_cnt);
-	seq_printf(s, "ppe_active=%u ppe_flows=%u ppe_add_skip=%u (in=%u v4=%u act=%u out=%u mac=%u) ppe_add_fail=%u\n",
+	seq_printf(s, "ppe_active=%u ppe_flows=%u ppe_add_skip=%u (in=%u v4=%u act=%u out=%u mac=%u) ppe_add_fail=%u pon_hits=%u/%u\n",
 		   adapter->ppe_active, adapter->ppe_count,
 		   adapter->ppe_add_skip, adapter->ppe_skip_in,
 		   adapter->ppe_skip_v4, adapter->ppe_skip_act,
 		   adapter->ppe_skip_out, adapter->ppe_skip_mac,
-		   adapter->ppe_add_fail);
+		   adapter->ppe_add_fail, adapter->ppe_pon_up_hits,
+		   adapter->ppe_pon_dn_hits);
 	seq_printf(s, "sw_members=%#x sw_fdb_deleted=%u\n",
 		   adapter->sw_members,
 		   adapter->sw_fdb_deleted);

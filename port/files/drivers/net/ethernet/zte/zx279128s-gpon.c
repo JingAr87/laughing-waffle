@@ -936,6 +936,7 @@ static void zx_gpon_reset_to_state_locked(struct zx_gpon *gp, u8 new_state)
 	writel(0, gp->mac + GPON_RX_EQD);
 	gp->data_gem_port = 0;
 	gp->data_tcont = 0;
+	zx_eth_set_pon_egress(0, 0);
 	zx_gpon_set_state_locked(gp, new_state);
 }
 
@@ -1196,24 +1197,12 @@ static netdev_tx_t zx_pon_xmit(struct sk_buff *skb, struct net_device *dev)
 	return zx_eth_pon_xmit(skb, dev, desc0, desc1, true);
 }
 
-static void zx_pon_program_trap_dmac(const u8 *mac)
-{
-	void __iomem *spa = ioremap(0x921d41b0, 8); /* ZX_SPA_TRAP_DMAC slot 2 */
-
-	if (!spa)
-		return;
-	writel(((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
-	       ((u32)mac[4] << 8) | mac[5], spa);
-	writel(((u32)mac[0] << 8) | mac[1], spa + 4);
-	iounmap(spa);
-}
-
 static int zx_pon_set_mac_address(struct net_device *dev, void *p)
 {
 	int ret = eth_mac_addr(dev, p);
 
 	if (!ret)
-		zx_pon_program_trap_dmac(dev->dev_addr);
+		zx_eth_pon_update_mac();
 	return ret;
 }
 
@@ -1222,6 +1211,7 @@ static const struct net_device_ops zx_pon_netdev_ops = {
 	.ndo_stop		= zx_gpon_net_stop,
 	.ndo_start_xmit		= zx_pon_xmit,
 	.ndo_set_mac_address	= zx_pon_set_mac_address,
+	.ndo_setup_tc		= zx_eth_pon_setup_tc,
 };
 
 static ssize_t gem_port_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1247,12 +1237,16 @@ static ssize_t gem_port_store(struct device *dev, struct device_attribute *attr,
 	spin_lock_irqsave(&gp->lock, flags);
 	if (!strcmp(op, "add")) {
 		writel(1u | (enc ? 2u : 0u), gp->mac + GPON_GEM_AES_TBL + port * 4);
-		if (port != gp->omcc_port)
+		if (port != gp->omcc_port) {
 			gp->data_gem_port = port;
+			zx_eth_set_pon_egress(gp->data_gem_port, gp->data_tcont);
+		}
 	} else if (!strcmp(op, "del")) {
 		writel(0u, gp->mac + GPON_GEM_AES_TBL + port * 4);
-		if (gp->data_gem_port == port)
+		if (gp->data_gem_port == port) {
 			gp->data_gem_port = 0;
+			zx_eth_set_pon_egress(0, gp->data_tcont);
+		}
 	} else {
 		spin_unlock_irqrestore(&gp->lock, flags);
 		return -EINVAL;
@@ -1296,6 +1290,7 @@ static ssize_t tcont_store(struct device *dev, struct device_attribute *attr,
 		zx_gpon_rmw(gp->mac + GPON_RX_BWMAP_TCONT_MAP + word * 4,
 			    0x3fu << shift, (tcont_id & 0x3fu) << shift);
 		gp->data_tcont = tcont_id;
+		zx_eth_set_pon_egress(gp->data_gem_port, gp->data_tcont);
 	}
 	spin_unlock_irqrestore(&gp->lock, flags);
 	return count;
@@ -1455,14 +1450,14 @@ static int zx_gpon_probe(struct platform_device *pdev)
 		strscpy(gp->pon_dev->name, "pon0", IFNAMSIZ);
 		gp->pon_dev->netdev_ops = &zx_pon_netdev_ops;
 		gp->pon_dev->pcpu_stat_type = NETDEV_PCPU_STAT_DSTATS;
+		gp->pon_dev->hw_features |= NETIF_F_HW_TC;
+		gp->pon_dev->features |= NETIF_F_HW_TC;
 		eth_hw_addr_random(gp->pon_dev);
 		SET_NETDEV_DEV(gp->pon_dev, dev);
 		netif_carrier_off(gp->pon_dev);
 		if (register_netdev(gp->pon_dev)) {
 			free_netdev(gp->pon_dev);
 			gp->pon_dev = NULL;
-		} else {
-			zx_pon_program_trap_dmac(gp->pon_dev->dev_addr);
 		}
 	}
 
