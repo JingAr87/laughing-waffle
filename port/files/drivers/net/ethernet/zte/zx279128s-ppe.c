@@ -244,7 +244,7 @@ static int zx_ppe_hash_entry(const struct zx_ppe_tuple *t, u16 flow,
 	       FIELD_PREP(ZX_CLA_W0_TCONT, pon_egress ? (tcont & 0x1f) : 0) |
 	       ZX_CLA_W0_BITS;
 	w[1] = 0xfa11c000 | FIELD_PREP(ZX_CLA_W1_PKT_LEN, pkt_len_enc);
-	w[2] = 0x00000608;
+	w[2] = 0x00000608 | (pon_egress ? ZX_CLA_W2_QID_DSCP_EN : 0);
 	w[3] = (u32)(rule & 0xf) << 28;
 	key_words = t->is_v6 ? 11 : 5;
 	for (i = 0; i < key_words; i++)
@@ -1016,6 +1016,45 @@ static int zx_ppe_init_pm_cmds(struct zx_eth_adapter *adapter)
 	return ret;
 }
 
+/* Populate CLA Table 9 (ram_index=0, entries 0..63) mapping IPv4/IPv6 DSCP
+ * to PON T-CONT hardware priority queues q0..q7 (Strict Priority q7 > q0):
+ *   q0: CS1/LE scavenger (DSCP 8)
+ *   q1: CS0 best-effort (default bulk traffic)
+ *   q2..q5: AF1x/CS2..CS5
+ *   q6: EF (DSCP 46, VoIP / real-time gaming)
+ *   q7: CS6/CS7 (DSCP >= 48, network control / DNS)
+ */
+static int zx_ppe_init_dscp_qid(struct zx_eth_adapter *adapter)
+{
+	u32 dscp, qid;
+	int ret;
+
+	for (dscp = 0; dscp < 64; dscp++) {
+		if (dscp == 8)
+			qid = 0;
+		else if (dscp < 10)
+			qid = 1;
+		else if (dscp < 24)
+			qid = 2;
+		else if (dscp < 32)
+			qid = 3;
+		else if (dscp < 40)
+			qid = 4;
+		else if (dscp == 46)
+			qid = 6;
+		else if (dscp < 48)
+			qid = 5;
+		else
+			qid = 7;
+
+		ret = zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_DSCP_QID,
+				  dscp, &qid, 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /*
  * Routed frames must reach the classifier: mark our MACs as routed (ONU
  * MAC table) and stop trapping IPv4 and frames to our MACs straight to the
@@ -1039,6 +1078,8 @@ static int zx_ppe_start(struct zx_eth_adapter *adapter)
 	}
 
 	ret = zx_ppe_init_pm_cmds(adapter);
+	if (!ret)
+		ret = zx_ppe_init_dscp_qid(adapter);
 	if (!ret)
 		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, 0, zx_ppe_sub, 2);
 	if (!ret)

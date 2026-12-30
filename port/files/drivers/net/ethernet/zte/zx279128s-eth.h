@@ -216,6 +216,8 @@
 #define ZX_CLA_HASH0		2	/* 256 flow entries, CRC-32 slot */
 #define ZX_CLA_HASH1		3	/* 128 flow entries, CRC-32C slot */
 #define ZX_CLA_AGING		8	/* hit flags, bank 0 then bank 1 */
+#define ZX_CLA_DSCP_QID		9	/* 64-entry DSCP/TC -> QID map (ram_index 0..15) */
+#define ZX_CLA_W2_QID_DSCP_EN	BIT(25)	/* enable DSCP/TC -> QID lookup in Table 9 */
 #define ZX_PM_FLOW		0	/* rewrite of a flow */
 #define ZX_PM_NEXT_HOP		1	/* new destination IP and MAC */
 #define ZX_PM_VLAN		2	/* VLAN tag values (C-VID/S-VID) */
