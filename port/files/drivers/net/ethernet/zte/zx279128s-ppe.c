@@ -667,7 +667,11 @@ int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
 	rw.sub_ram = (cmd_addr != ZX_PM_CMD_NOP) ? flow : 0;
 
 	if (push_vlan) {
-		u32 vword = vlan_vid | ((u32)vlan_prio << 13);
+		u32 tci = vlan_vid | ((u32)vlan_prio << 13);
+		/* ZX_PM_VLAN packs two 16-bit {PRI[2:0], CFI, VID[11:0]} tags:
+		 * [15:0]=Tag0, [31:16]=Tag1 (used by ADD_VLAN cmd 0x0006aa80).
+		 */
+		u32 vword = tci | (tci << 16);
 
 		ret = zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_VLAN, flow, &vword, 1);
 		if (ret)
