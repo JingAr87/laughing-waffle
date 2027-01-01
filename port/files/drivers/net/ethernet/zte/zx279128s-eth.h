@@ -387,6 +387,7 @@ struct zx_eth_adapter {
 	u32			rx_alias_cnt;
 	u32			rx_nobuf_cnt;
 	u32			rx_rel_fail;
+	u32			rx_rel_pend[ZX_RX_BANKS][ZX_RX_QUEUES][2];
 	u32			rx_bad_cnt;
 
 	/* TX ring, BMU buffer allocation and the TX counters */

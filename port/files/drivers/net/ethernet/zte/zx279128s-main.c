@@ -367,7 +367,6 @@ static int zx_tm_read0(struct zx_eth_adapter *adapter, u32 table, u32 index,
  */
 static int zx_tm_init(struct zx_eth_adapter *adapter)
 {
-	static const u32 queue[4] = { 0x00800400, 0, 0, 0 };
 	/* Stock tm_128s.ko tm_pon_tm_red_initial(): in_buffer_queue_cfg
 	 * reserved=32, shared=512 (32 | (512 << 13) = 0x00400020).
 	 */
@@ -395,7 +394,23 @@ static int zx_tm_init(struct zx_eth_adapter *adapter)
 			return ret;
 	}
 	for (i = 16; i < 400; i++) {
-		ret = zx_tm_write(adapter, ZX_TM_TABLE_QUEUE, i, queue);
+		u32 qcfg[4] = { 0, 0, 0, 0 };
+
+		/* Stock tm_128s.ko tm_pon_tm_red_initial() out-buffer-queue
+		 * quota: 16..335 64/2047, 336..375 block heads and 376..391
+		 * 64/3072, the rest 64/1023.  Prevents a single stalled
+		 * egress queue from eating the entire 4096-buffer pool.
+		 */
+		if (i < 336)
+			qcfg[0] = 64U | (2047U << 11);
+		else if (i < 376)
+			qcfg[0] = 64U | (((i % 8) == 0) ?
+					 (3072U << 11) : (1023U << 11));
+		else if (i < 392)
+			qcfg[0] = 64U | (3072U << 11);
+		else
+			qcfg[0] = 64U | (1023U << 11);
+		ret = zx_tm_write(adapter, ZX_TM_TABLE_QUEUE, i, qcfg);
 		if (ret)
 			return ret;
 	}
@@ -588,6 +603,10 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 		adapter->rx_cur_idx[1][i] = 0;
 		adapter->rx_synced[0][i] = false;
 		adapter->rx_synced[1][i] = false;
+		adapter->rx_rel_pend[0][i][0] = 0;
+		adapter->rx_rel_pend[0][i][1] = 0;
+		adapter->rx_rel_pend[1][i][0] = 0;
+		adapter->rx_rel_pend[1][i][1] = 0;
 	}
 	adapter->tx_pending = 0;
 	adapter->tx_complete_cnt = 0;
@@ -1037,58 +1056,33 @@ static int zx_eth_rx_ring(struct zx_eth_adapter *adapter, int bank, int q,
 
 		if (bp >= ZX_NUM_BUFFERS ||
 		    (is_omci ? (len == 0 || len > 2032) : (len < ETH_HLEN || len > 1536))) {
-			u32 scan, idx2, found = 0;
-
-			if (adapter->rx_synced[bank][q]) {
-				/*
-				 * The hardware counted this slot but it
-				 * holds no frame: it can leave a slot
-				 * empty (e.g. when it had no buffer).
-				 * Consume it as the vendor driver does.
-				 * Waiting for it would leave our index
-				 * behind the hardware's for good.
-				 */
-				adapter->rx_bad_cnt++;
-				if (net_ratelimit())
-					dev_warn(adapter->dev,
-						 "rxq%d.%d: skipping slot %u (%08x %08x %08x %08x), %u pending\n",
-						 q, bank, idx, le32_to_cpu(desc[0]),
-						 le32_to_cpu(desc[1]),
-						 le32_to_cpu(desc[2]),
-						 le32_to_cpu(desc[3]), avail);
-				zx_rx_consume(desc, rel);
-				adapter->rx_cur_idx[bank][q]++;
-				work_done++;
-				avail--;
-				if (bp && bp < ZX_NUM_BUFFERS &&
-				    zx_bmu_free_bp(adapter, bp))
-					adapter->bmu_free_fail++;
-				continue;
+			/*
+			 * The hardware counted this slot but it holds no valid
+			 * frame: it can leave a slot empty (e.g. when it had no
+			 * buffer).  Consume it whether or not the queue was
+			 * synced yet; skipping ahead without releasing skipped
+			 * slots leaks BMU buffers, and stalling on an invalid
+			 * slot wedges the queue permanently.
+			 */
+			if (!adapter->rx_synced[bank][q]) {
+				adapter->rx_synced[bank][q] = true;
+				adapter->rx_resync_cnt++;
 			}
-
-			for (scan = 1; scan < ZX_NUM_RX_DESC; scan++) {
-				__le32 *d2;
-				u16 bp2, len2;
-				bool is_omci2;
-
-				idx2 = (idx + scan) % ZX_NUM_RX_DESC;
-				d2 = ring_base + idx2 * ZX_DESC_SIZE;
-				dma_rmb();
-				bp2 = (((u8 *)d2)[7] >> 1) |
-				      ((u16)((u8 *)d2)[8] << 7);
-				len2 = (le32_to_cpu(d2[3]) >> 2) & 0x3fff;
-				is_omci2 = !!(((u8 *)d2)[6] & 0x04);
-				if (bp2 < ZX_NUM_BUFFERS &&
-				    (is_omci2 ? (len2 > 0 && len2 <= 2032) :
-						(len2 >= ETH_HLEN && len2 <= 1536))) {
-					found = 1;
-					break;
-				}
-			}
-			if (!found)
-				break;
-			adapter->rx_cur_idx[bank][q] = idx2;
-			adapter->rx_resync_cnt++;
+			adapter->rx_bad_cnt++;
+			if (net_ratelimit())
+				dev_warn(adapter->dev,
+					 "rxq%d.%d: skipping slot %u (%08x %08x %08x %08x), %u pending\n",
+					 q, bank, idx, le32_to_cpu(desc[0]),
+					 le32_to_cpu(desc[1]),
+					 le32_to_cpu(desc[2]),
+					 le32_to_cpu(desc[3]), avail);
+			zx_rx_consume(desc, rel);
+			adapter->rx_cur_idx[bank][q]++;
+			work_done++;
+			avail--;
+			if (bp && bp < ZX_NUM_BUFFERS &&
+			    zx_bmu_free_bp(adapter, bp))
+				adapter->bmu_free_fail++;
 			continue;
 		}
 		adapter->rx_synced[bank][q] = true;
@@ -1193,10 +1187,25 @@ static int zx_eth_rx_ring(struct zx_eth_adapter *adapter, int bank, int q,
 	}
 	if (rel[0] || rel[1])
 		dma_wmb();
-	if (rel[0] && zx_rx_release(adapter, bank, q, 0, rel[0]))
-		adapter->rx_rel_fail++;
-	if (rel[1] && zx_rx_release(adapter, bank, q, 1, rel[1]))
-		adapter->rx_rel_fail++;
+	{
+		u32 c;
+
+		for (c = 0; c < 2; c++) {
+			u32 total = rel[c] + adapter->rx_rel_pend[bank][q][c];
+
+			adapter->rx_rel_pend[bank][q][c] = 0;
+			while (total) {
+				u32 chunk = min_t(u32, total, 1023);
+
+				if (zx_rx_release(adapter, bank, q, c, chunk)) {
+					adapter->rx_rel_fail++;
+					adapter->rx_rel_pend[bank][q][c] = total;
+					break;
+				}
+				total -= chunk;
+			}
+		}
+	}
 	return work_done;
 }
 
