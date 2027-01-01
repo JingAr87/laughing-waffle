@@ -364,16 +364,17 @@ static int zx_ppe_alloc(unsigned long *map, int size, int first)
  */
 static void zx_ppe_mangle_eth(const struct flow_action_entry *act, void *eth)
 {
-	void *dest = eth + act->mangle.offset;
-	const void *src = &act->mangle.val;
+	u8 *d = eth + act->mangle.offset;
+	const u8 *s = (const u8 *)&act->mangle.val;
+	const u8 *m = (const u8 *)&act->mangle.mask;
+	int i;
 
-	if (act->mangle.offset > 8)
-		return;
-	if (act->mangle.mask == 0xffff) {
-		src += 2;
-		dest += 2;
+	/* flow_action_entry.mangle.mask: 1 keeps the original bit, 0 writes val */
+	for (i = 0; i < 4; i++) {
+		if (act->mangle.offset + i >= ETH_ALEN * 2)
+			break;
+		d[i] = (d[i] & m[i]) | (s[i] & ~m[i]);
 	}
-	memcpy(dest, src, act->mangle.mask ? 2 : 4);
 }
 
 int zx_ppe_flow_add(struct zx_eth_adapter *adapter,
@@ -1135,6 +1136,11 @@ static void zx_ppe_stop(struct zx_eth_adapter *adapter)
 	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE, ZX_PPE_V6_RULE, NULL, 0);
 	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_INDEX, ZX_PPE_V4_INDEX, NULL, 0);
 	zx_pp_write(adapter, ZX_CLA_BASE, ZX_CLA_EXTRA_RULE, ZX_PPE_V4_RULE, NULL, 0);
+	/* Clear hardware-resident per-flow PM SUB and VLAN entries (1..127) */
+	for (i = 1; i < ZX_PPE_FLOWS; i++) {
+		zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_SUB, i, NULL, 0);
+		zx_pp_write(adapter, ZX_PM_BASE, ZX_PM_VLAN, i, NULL, 0);
+	}
 	for (i = 0; i < ARRAY_SIZE(zx_ppe_regs); i++)
 		writel(adapter->ppe_saved[i], base + zx_ppe_regs[i]);
 	dev_info(adapter->dev, "hardware flow offload disabled\n");
