@@ -450,11 +450,13 @@ static void zx_pp_init(struct zx_eth_adapter *adapter)
 	 * the IPv4 trap for flow offload loses IPv4 between two LAN hosts.
 	 */
 	writel(0x00000000, base + ZX_SBRG_LEARN);
-	/* Send unknown unicast on ALL ports including PON (bp=0, bits 9:8=3)
-	 * to CPU, and never flood PON unknown-unicast/broadcast to UNI ports
-	 * (otherwise downstream PON misses loop out wan/lan at line rate).
+	/* Send unknown unicast on ALL ports (0-7, including PON bp=0 and
+	 * IDM0/IDM1 bp=6/7) to CPU (action=3).  Leaving bp=6/7 at action=1
+	 * (flood) copies unclassified unknown-unicast frames (e.g. IPv6 over
+	 * PPPoE+VLAN) into undrained TM egress queues 336..399, permanently
+	 * pinning BMU pool 0 buffers.
 	 */
-	writel(0xff5fffff, base + 0x388340);
+	writel(0xffffffff, base + 0x388340);
 	writel(0x00000000, base + 0x388344);
 	writel(0x000000ff, base + 0x388380);
 	writel(0xaaaaaaaa, base + 0x38863c);
