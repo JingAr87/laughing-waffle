@@ -160,6 +160,7 @@
 #define  ZX_BMU_BUF_ALLOC_REQ	BIT(0)
 #define  ZX_BMU_BUF_ALLOC_BUSY	GENMASK(1, 0)
 #define ZX_BMU_FREE_STATUS	(ZX_BMU_BASE + 0xdc)
+#define ZX_BMU_FREE_CNT		(ZX_BMU_BASE + 0x80)
 #define  ZX_BMU_FREE_SLOTS	GENMASK(8, 3)
 #define ZX_BMU_THRES1		(ZX_BMU_BASE + 0x48)
 #define ZX_BMU_THRES2		(ZX_BMU_BASE + 0x4c)
@@ -381,11 +382,15 @@ struct zx_eth_adapter {
 	u32			bmu_alloc_late;		/* buffers of timed-out requests */
 	bool			bmu_alloc_pending;
 	u32			bmu_free_fail;
+	u32			bmu_free_deferred;
+	u32			bmu_free_rh, bmu_free_rt, bmu_free_rc;
+	u16			bmu_free_retry[512];
 	u32			rx_cur_idx[ZX_RX_BANKS][ZX_RX_QUEUES];
 	bool			rx_synced[ZX_RX_BANKS][ZX_RX_QUEUES];
 	u32			rx_resync_cnt;
 	u32			rx_alias_cnt;
 	u32			rx_nobuf_cnt;
+	u32			rx_pool1_drop;
 	u32			rx_rel_fail;
 	u32			rx_rel_pend[ZX_RX_BANKS][ZX_RX_QUEUES][2];
 	u32			rx_bad_cnt;

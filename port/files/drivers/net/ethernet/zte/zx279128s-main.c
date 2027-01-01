@@ -82,27 +82,71 @@ static int zx_bmu_alloc_bp(struct zx_eth_adapter *adapter)
 	return ret;
 }
 
-static int zx_bmu_free_bp(struct zx_eth_adapter *adapter, u16 bp)
+/* Caller must hold bmu_free_lock; cap spin to 100 us and defer overflow. */
+static int zx_bmu_free_w_locked(struct zx_eth_adapter *a, u32 w)
 {
 	u32 val;
+
+	if (!a->bmu_free_slots) {
+		if (readl_poll_timeout_atomic(a->base + ZX_BMU_FREE_STATUS,
+					      val, val & ZX_BMU_FREE_SLOTS,
+					      1, 100))
+			return -EAGAIN;
+		a->bmu_free_slots = FIELD_GET(ZX_BMU_FREE_SLOTS, val);
+	}
+	a->bmu_free_slots--;
+	writel_relaxed(w, a->base + ZX_BMU_BUF_FREE);
+	return 0;
+}
+
+static void zx_bmu_free_drain(struct zx_eth_adapter *a, int budget)
+{
+	spin_lock_bh(&a->bmu_free_lock);
+	while (budget-- > 0 && a->bmu_free_rc) {
+		if (zx_bmu_free_w_locked(a, a->bmu_free_retry[a->bmu_free_rh]))
+			break;
+		a->bmu_free_rh = (a->bmu_free_rh + 1) & 511;
+		a->bmu_free_rc--;
+	}
+	spin_unlock_bh(&a->bmu_free_lock);
+}
+
+/* Never drop buffers when the BMU free FIFO is briefly full: queue them in
+ * a 512-slot retry ring and return 0 once accepted.
+ */
+static int zx_bmu_free_val(struct zx_eth_adapter *a, u32 w)
+{
 	int ret = 0;
 
-	spin_lock_bh(&adapter->bmu_free_lock);
-	if (!adapter->bmu_free_slots) {
-		ret = readl_poll_timeout_atomic(adapter->base + ZX_BMU_FREE_STATUS,
-						val, val & ZX_BMU_FREE_SLOTS, 1, 5000);
-		if (ret) {
-			adapter->bmu_free_fail++;
-			goto out;
-		}
-		adapter->bmu_free_slots = FIELD_GET(ZX_BMU_FREE_SLOTS, val);
+	zx_bmu_free_drain(a, 32);
+	spin_lock_bh(&a->bmu_free_lock);
+	if (!zx_bmu_free_w_locked(a, w)) {
+		spin_unlock_bh(&a->bmu_free_lock);
+		return 0;
 	}
-
-	adapter->bmu_free_slots--;
-	writel_relaxed(bp, adapter->base + ZX_BMU_BUF_FREE);
-out:
-	spin_unlock_bh(&adapter->bmu_free_lock);
+	if (a->bmu_free_rc < 512) {
+		a->bmu_free_retry[a->bmu_free_rt] = (u16)w;
+		a->bmu_free_rt = (a->bmu_free_rt + 1) & 511;
+		a->bmu_free_rc++;
+		a->bmu_free_deferred++;
+	} else {
+		a->bmu_free_fail++;
+		ret = -ENOSPC;
+	}
+	spin_unlock_bh(&a->bmu_free_lock);
 	return ret;
+}
+
+static int zx_bmu_free_bp(struct zx_eth_adapter *adapter, u16 bp)
+{
+	return zx_bmu_free_val(adapter, bp);
+}
+
+static int zx_bmu_free_bp_pool(struct zx_eth_adapter *a, u16 bp, bool pool1)
+{
+	if (bp >= (pool1 ? ZX_TAB1_ENTRIES : ZX_NUM_BUFFERS))
+		return -EINVAL;
+	return zx_bmu_free_val(a, bp | (pool1 ? BIT(15) : 0));
 }
 
 /* ---- RX descriptor release ----------------------------------------- */
@@ -612,6 +656,9 @@ static int zx_hw_init(struct zx_eth_adapter *adapter)
 	adapter->tx_complete_cnt = 0;
 	adapter->tx_done_excess = 0;
 	adapter->bmu_free_slots = 0;
+	adapter->bmu_free_rh = 0;
+	adapter->bmu_free_rt = 0;
+	adapter->bmu_free_rc = 0;
 
 	writel((u32)adapter->pon_tx_ring_dma, base + ZX_DMA_AREA50);
 	writel((u32)adapter->tx_ring_dma, base + ZX_DMA_TX_RING);
@@ -1053,6 +1100,19 @@ static int zx_eth_rx_ring(struct zx_eth_adapter *adapter, int bank, int q,
 		is_omci = !!(b6 & 0x04);
 		src_bp = b6 >> 3;
 		port = src_bp ? (src_bp - 1) : 0;
+
+		/* Pool 1 is a separate 512-entry jumbo buffer pool; never read
+		 * it as pool 0 or free it back into pool 0.
+		 */
+		if (((u8 *)desc)[9] & 1) {
+			adapter->rx_pool1_drop++;
+			zx_rx_consume(desc, rel);
+			adapter->rx_cur_idx[bank][q]++;
+			work_done++;
+			avail--;
+			(void)zx_bmu_free_bp_pool(adapter, bp, true);
+			continue;
+		}
 
 		if (bp >= ZX_NUM_BUFFERS ||
 		    (is_omci ? (len == 0 || len > 2032) : (len < ETH_HLEN || len > 1536))) {
@@ -1524,6 +1584,8 @@ static void zx_mib_work(struct work_struct *work)
 			zx_mib_update(netdev_priv(adapter->ports[i]));
 	mutex_unlock(&adapter->mib_lock);
 
+	zx_bmu_free_drain(adapter, 64);
+
 	schedule_delayed_work(&adapter->mib_work, ZX_MIB_INTERVAL);
 }
 
@@ -1676,9 +1738,11 @@ static int zx_eth_dma_state_show(struct seq_file *s, void *data)
 		   adapter->sw_members,
 		   adapter->sw_fdb_deleted);
 	zx_idm_debugfs_show(adapter, s);
-	seq_printf(s, "bmu_alloc_fail=%u bmu_alloc_late=%u bmu_free_fail=%u bmu_free_slots=%u\n",
+	seq_printf(s, "bmu_alloc_fail=%u bmu_alloc_late=%u bmu_free_fail=%u bmu_free_slots=%u bmu_free_b=%u bmu_free_def=%u rx_pool1=%u\n",
 		   adapter->bmu_alloc_fail, adapter->bmu_alloc_late,
-		   adapter->bmu_free_fail, adapter->bmu_free_slots);
+		   adapter->bmu_free_fail, adapter->bmu_free_slots,
+		   readl(adapter->base + ZX_BMU_FREE_CNT),
+		   adapter->bmu_free_deferred, adapter->rx_pool1_drop);
 
 	for (i = 0; i < 0x100; i += 4)
 		seq_printf(s, "bmu+%03x=%08x\n", i,
