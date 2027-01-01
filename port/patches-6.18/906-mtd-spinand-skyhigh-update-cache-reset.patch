@@ -1,0 +1,22 @@
+Subject: [PATCH] mtd: spinand: skyhigh: use Program Load Reset for update_cache
+
+On SkyHigh S35ML01G301 (0x01:0x15) and S35ML02G300 (0x01:0x25),
+update_cache_variants with reset=false (0x34/0x84) can drop the first
+512 bytes of a page to 0xFF under JFFS2/UBIFS write pressure. Switch
+to reset=true (0x32/0x02).
+
+Backported from G1612-C ZWRT patch 907 (upstream zte-e2631-openwrt PR #16).
+
+--- a/drivers/mtd/nand/spi/skyhigh.c
++++ b/drivers/mtd/nand/spi/skyhigh.c
+@@ -29,8 +29,8 @@ static SPINAND_OP_VARIANTS(write_cache_variants,
+ 		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static SPINAND_OP_VARIANTS(update_cache_variants,
+-		SPINAND_PROG_LOAD_1S_1S_4S_OP(false, 0, NULL, 0),
+-		SPINAND_PROG_LOAD_1S_1S_1S_OP(false, 0, NULL, 0));
++		SPINAND_PROG_LOAD_1S_1S_4S_OP(true, 0, NULL, 0),
++		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
+ 
+ static int skyhigh_spinand_ooblayout_ecc(struct mtd_info *mtd, int section,
+ 					 struct mtd_oob_region *region)
