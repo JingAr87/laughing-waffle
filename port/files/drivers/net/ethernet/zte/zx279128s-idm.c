@@ -36,11 +36,11 @@
 static struct zx_eth_adapter __rcu *zx_idm_active_adapter;
 
 static bool idm_wed_enable = true;
-module_param(idm_wed_enable, bool, 0644);
+module_param(idm_wed_enable, bool, 0600);
 MODULE_PARM_DESC(idm_wed_enable, "Enable Mini-WED zero-skb DL/UL fastpath (IDM <-> Wi-Fi WFDMA)");
 
 static bool idm_l2_ul_enable = true;
-module_param(idm_l2_ul_enable, bool, 0644);
+module_param(idm_l2_ul_enable, bool, 0600);
 MODULE_PARM_DESC(idm_l2_ul_enable, "Enable L2 Wi-Fi -> LAN IDM TX offload (sbrg)");
 
 struct zx_idm_wed_binding {
