@@ -1,0 +1,57 @@
+From: G1612-C ZWRT Backport <dev@openwrt.org>
+Subject: [PATCH] wifi: mt7915: rate-limit station WTBL polling on tx-free (sta_poll_ms)
+
+Ported from Zlion-Y/zte-e2631-openwrt (PR #5) via G1612-C ZWRT patches
+205 and 207. Station WTBL polling costs ~10 PCIe reads per active STA;
+on ZX279128S/R where reads serialize under the global L2C IO lock this
+dominates the TX-free completion path. Default sta_poll_ms=20 stays
+inside mac80211's 100 ms keep_active window.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -8,6 +8,15 @@
+ #include "../dma.h"
+ #include "mac.h"
+ #include "mcu.h"
++
++/*
++ * Station WTBL polling (airtime, GI, ack RSSI) costs ~10 PCIe reads per active
++ * station. On SoCs where device reads are serialized with L2C maintenance under
++ * a global lock that dominates the tx completion path. Rate-limit it.
++ */
++static unsigned int sta_poll_ms = 20;
++module_param(sta_poll_ms, uint, 0644);
++MODULE_PARM_DESC(sta_poll_ms, "min interval between station WTBL polls on tx-free, ms (0: every event)");
+ 
+ #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
+ 
+@@ -867,8 +876,16 @@ mt7915_mac_tx_free_done(struct mt7915_dev *dev,
+ {
+ 	struct sk_buff *skb, *tmp;
+ 
+-	if (!list_empty_careful(&dev->mt76.sta_poll_list))
+-		mt7915_mac_sta_poll(dev);
++	if (!list_empty_careful(&dev->mt76.sta_poll_list)) {
++		unsigned int ms = READ_ONCE(sta_poll_ms);
++		u64 now = ktime_get_coarse_boottime_ns();
++
++		if (!ms || !dev->sta_poll_last ||
++		    now - dev->sta_poll_last >= (u64)ms * NSEC_PER_MSEC) {
++			dev->sta_poll_last = now;
++			mt7915_mac_sta_poll(dev);
++		}
++	}
+ 
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -262,6 +262,7 @@ struct mt7915_dev {
+ 		struct mt76_dev mt76;
+ 		struct mt76_phy mphy;
+ 	};
++	u64 sta_poll_last;
+ 
+ 	struct mt7915_hif *hif2;
+ 	struct mt7915_reg_desc reg;
